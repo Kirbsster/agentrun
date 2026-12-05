@@ -1,0 +1,460 @@
+"""Command-line entry point."""
+
+import argparse
+import json
+import shlex
+import sqlite3
+import subprocess
+import sys
+import time
+from contextlib import closing
+from pathlib import Path
+
+from . import attempts, claim, dashboard, feedback, handoffs, interviews, lifecycle, processes, project
+from . import provider_quota, quota, records, routing, verify, workspace
+
+
+def add_command(subcommands, name, **kwargs):
+    parser = subcommands.add_parser(name, **kwargs)
+    parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                        help="Emit machine-readable JSON")
+    return parser
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog="agentrun")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    def project_command(name):
+        command = add_command(commands, name)
+        command.add_argument("--repo", type=Path, default=Path.cwd())
+        return command
+
+    project_command("init").add_argument("--project")
+    plan = project_command("plan")
+    actions = plan.add_subparsers(dest="action", required=True)
+    for action in ("add", "edit"):
+        add_command(actions, action).add_argument("file", type=Path)
+    add_command(actions, "list")
+
+    route = project_command("route")
+    route.add_argument("job")
+    route.add_argument("--provider", choices=project.PROVIDERS)
+    route.add_argument("--model")
+    route.add_argument("--effort")
+    route.add_argument("--reason")
+    route_report = project_command("routing").add_subparsers(dest="action", required=True)
+    add_command(route_report, "report")
+    project_command("retro").add_argument("--proposal", type=Path)
+
+    brief = project_command("brief")
+    brief.add_argument("job")
+    brief.add_argument("--show", action="store_true")
+    project_command("claim").add_argument("job")
+    for name in ("dispatch", "followup", "retry"):
+        execution = project_command(name)
+        execution.add_argument("job")
+        execution.add_argument("--override-quota", metavar="REASON")
+        if name == "followup":
+            execution.add_argument("message")
+        if name == "retry":
+            execution.add_argument("--reason", required=True)
+    collect = project_command("collect")
+    collect.add_argument("job")
+    collect.add_argument("--reparse", action="store_true", help="Reparse a saved reply after a parsing failure")
+    for name in ("cancel", "inspect", "verify", "ready", "merged", "accept"):
+        project_command(name).add_argument("job")
+    for name in ("workers", "recover"):
+        project_command(name)
+    wait = project_command("wait")
+    wait.add_argument("job", nargs="?")
+    wait.add_argument("--any", action="store_true", help="Wait for any attempt")
+    wait.add_argument("--timeout", type=float, metavar="SECONDS")
+    logs = project_command("logs")
+    logs.add_argument("job")
+    logs.add_argument("--follow", action="store_true")
+    logs.add_argument("--lines", type=int, default=10)
+    logs.add_argument("--stream", choices=("stdout.jsonl", "stderr.log", "supervisor.log"), default="stderr.log")
+    project_command("status")
+    trial = project_command("trial-merge")
+    trial.add_argument("left")
+    trial.add_argument("right")
+    trial.add_argument("--profile", default="fast")
+    dashboard = project_command("dashboard")
+    dashboard_mode = dashboard.add_mutually_exclusive_group()
+    dashboard_mode.add_argument("--watch", action="store_true")
+    dashboard_mode.add_argument("--interactive", action="store_true")
+    project_command("tmux").add_argument("--name", default="agentrun")
+    lesson = project_command("lesson")
+    lesson_actions = lesson.add_subparsers(dest="action", required=True)
+    lesson_add = add_command(lesson_actions, "add")
+    lesson_add.add_argument("text")
+    lesson_add.add_argument("--job", required=True)
+    lesson_add.add_argument("--tag", choices=records.TAGS, required=True)
+    workspace_parser = project_command("workspace")
+    workspace_actions = workspace_parser.add_subparsers(dest="action", required=True)
+    add_command(workspace_actions, "build")
+    publish = add_command(workspace_actions, "publish")
+    publish.add_argument("--record-slug")
+    publish.add_argument("--record-version")
+    publish.add_argument("--record-hash")
+    publish.add_argument("--private-confirmed", action="store_true")
+    add_command(workspace_actions, "serve").add_argument("--port", type=int, default=8765)
+    interview = project_command("interview").add_subparsers(dest="action", required=True)
+    add_command(interview, "list")
+    add_command(interview, "models").add_argument("--provider", choices=project.PROVIDERS, required=True)
+    interview_run = add_command(interview, "run")
+    interview_run.add_argument("manifest", type=Path)
+    interview_run.add_argument("--approved", action="store_true")
+    selection = interview_run.add_mutually_exclusive_group()
+    selection.add_argument("--model")
+    selection.add_argument("--all", action="store_true")
+    selection.add_argument("--new-models", action="store_true")
+    interview_run.add_argument("--override-quota", metavar="REASON")
+    for name in ("results", "compare", "grade", "publish"):
+        command = add_command(interview, name)
+        command.add_argument("run")
+        if name == "grade":
+            command.add_argument("file", type=Path)
+        if name == "publish":
+            command.add_argument("--version", required=True)
+    feedback_parser = project_command("feedback")
+    feedback_actions = feedback_parser.add_subparsers(dest="action", required=True)
+    add_command(feedback_actions, "import").add_argument("file", type=Path)
+    add_command(feedback_actions, "list").add_argument("--all", action="store_true")
+    resolve = add_command(feedback_actions, "resolve")
+    resolve.add_argument("id")
+    resolve.add_argument("--note", required=True)
+    handoff = project_command("handoff").add_subparsers(dest="action", required=True)
+    handoff_start = add_command(handoff, "start")
+    handoff_start.add_argument("job")
+    handoff_start.add_argument("--kind", choices=("interactive", "cloud"), required=True)
+    handoff_start.add_argument("--session", required=True)
+    handoff_start.add_argument("--override-quota")
+    handoff_finish = add_command(handoff, "finish")
+    handoff_finish.add_argument("job")
+    how = handoff_finish.add_mutually_exclusive_group(required=True)
+    how.add_argument("--result", type=Path)
+    how.add_argument("--stopped-confirmed", action="store_true")
+
+    quota_parser = add_command(commands, "quota")
+    quota_parser.add_argument("--provider", choices=project.PROVIDERS, default="claude")
+    quota_parser.add_argument("--account", default="default", help="Local account alias")
+    quota_parser.add_argument("--max-age", type=int, default=1800, metavar="SECONDS")
+    mode = quota_parser.add_mutually_exclusive_group()
+    mode.add_argument("--capture-claude-statusline", action="store_true", help="Receive Claude Code JSON on stdin")
+    mode.add_argument("--refresh", action="store_true", help="Read Codex or Antigravity quota now")
+    mode.add_argument("--claude-settings", action="store_true", help="Print a Claude Code statusLine settings object")
+
+    return parser.parse_args(argv)
+
+
+def quota_command(args):
+    if (args.capture_claude_statusline or args.claude_settings) and args.provider != "claude":
+        raise ValueError("Claude status-line options require the Claude provider")
+    if args.max_age <= 0:
+        raise ValueError("Maximum quota age must be positive")
+    if args.capture_claude_statusline:
+        count = quota.capture(quota.read_frame(sys.stdin.buffer), args.account)
+        return {"updated": count}, None
+    if args.claude_settings:
+        account = quota.account_label(args.account)
+        settings = {
+            "statusLine": {
+                "type": "command",
+                "command": shlex.join(["agentrun", "quota", "--account", account,
+                                       "--capture-claude-statusline"]),
+            }
+        }
+        return settings, json.dumps(settings, indent=2)
+    if args.refresh:
+        provider_quota.refresh(args.provider, args.account)
+    if args.provider == "claude":
+        result = quota.status(args.account, args.max_age)
+    else:
+        result = provider_quota.status(args.provider, args.account, args.max_age)
+    rendered = [f"{args.provider} account {result['account']}"]
+    if not result["windows"]:
+        rendered.append("Quota unknown")
+
+    for window in result["windows"]:
+        name = window["window"]
+        if "pool" in window:
+            name = f"{window['pool']} / {name}"
+        line = f"{name}: {window['status']}"
+        if "used_percentage" in window:
+            line += f" · {window['used_percentage']:g}% used"
+            if window.get("resets_at") is not None:
+                line += f" · reset at Unix {window['resets_at']}"
+        rendered.append(line)
+    return result, "\n".join(rendered)
+
+
+def run(args):
+    if args.command == "quota":
+        return quota_command(args)
+    if args.command == "init":
+        result = project.init(args.repo, args.project or args.repo.resolve().name)
+        return result, f"Project {result['project']} at {result['repo']}"
+    if args.command == "workspace":
+        repo = args.repo.resolve()
+        with closing(project.open_state(repo)):
+            pass
+        if args.action == "serve":
+            workspace.serve(repo, args.port)
+            return None, None
+        if args.action == "build":
+            result = workspace.build(repo)
+            return result, result["file"]
+        result = workspace.publish(repo, args)
+        previous = result["previous"]
+        if result["due"]:
+            source = f"Publish {result['file']} as a private Claude Artifact. Verify visibility before recording it."
+        elif result["changed"]:
+            source = "Snapshot changed. The configured publication interval has not elapsed."
+        else:
+            source = "Snapshot matches the last published version."
+        previous = f"\nPrevious artifact {previous['slug']} · version {previous['version']}" if previous else ""
+        return result, source + previous + f"\nSHA-256 {result['sha256']}"
+    if args.command == "lesson":
+        return records.lesson(args.repo.resolve(), args.text, args.job, args.tag), f"Lesson recorded · {args.job}"
+    if args.command == "dashboard":
+        repo = args.repo.resolve()
+        if args.interactive:
+            if args.json:
+                raise ValueError("Use dashboard without --json for the interactive display")
+            dashboard.create(repo).run()
+            return None, None
+        previous = None
+        while True:
+            data = workspace.state(repo, workspace.read_settings(repo))
+            lines = [f"{data['title']} · {data['complete']} / {len(data['jobs'])} complete"]
+            for job in data["jobs"]:
+                worker = data["workers"].get(job["id"])
+                elapsed = f" · {int((time.time() - worker['started_at']) // 5) * 5}s" if worker else ""
+                lines.append(f"{job['id']} · {job['state']} · {job['attempt_state'] or 'no attempt'}" + elapsed)
+            for provider, windows in data["quota"].items():
+                labels = [f"{window['window']} {window.get('used_percentage', 'unknown')}% used ({window['status']})"
+                          if 'used_percentage' in window else f"{window['window']} {window['status']}"
+                          for window in windows]
+                lines.append(f"{provider} quota · " + (", ".join(labels) or "unknown"))
+            text = "\n".join(lines)
+            if not args.watch:
+                return data, text
+            if text != previous:
+                print(json.dumps(data) if args.json else text, flush=True)
+                previous = text
+            time.sleep(2)
+    if args.command == "tmux":
+        repo = args.repo.resolve()
+        with closing(project.open_state(repo)):
+            pass
+        if not project.JOB_ID.fullmatch(args.name):
+            raise ValueError("tmux session name must be a simple identifier")
+        target = f"={args.name}"
+        result = processes.run(["tmux", "has-session", "-t", target], cwd=repo)
+        if result.returncode == 0:
+            raise ValueError(f"tmux session {args.name} already exists")
+        claim.invoke(["tmux", "new-session", "-d", "-s", args.name, "-c", str(repo)], repo)
+        panel = ["env", f"PYTHONPATH={attempts.module_env()['PYTHONPATH']}", sys.executable, "-m", "agentrun",
+                 "dashboard", "--repo", str(repo), "--watch"]
+        claim.invoke(["tmux", "split-window", "-h", "-t", args.name, "-c", str(repo), shlex.join(panel)], repo)
+        return {"session": args.name}, f"Attach using tmux attach -t {shlex.quote(args.name)}"
+    execution = {"dispatch", "followup", "retry", "collect", "cancel", "workers", "recover", "wait", "logs"}
+    if args.command in execution:
+        repo = args.repo.resolve()
+        with closing(project.open_state(repo)):
+            pass
+        if args.command == "workers":
+            result = attempts.workers(repo)
+            return result, "\n".join(f"{row['job']} · {row['provider']} · {row['state']}" for row in result) or "No attempts"
+        if args.command == "recover":
+            result = attempts.recover(repo)
+            return result, f"Reconciled {len(result)} attempts"
+        if args.command == "wait":
+            if args.any and args.job:
+                raise ValueError("Specify a job or --any")
+            if args.timeout is not None and not 0 <= args.timeout <= 86400:
+                raise ValueError("Wait timeout must be from 0 to 86400 seconds")
+            result = attempts.wait(repo, args.job, args.timeout)
+        elif args.command == "logs":
+            if not 1 <= args.lines <= 100:
+                raise ValueError("Log tail must contain from 1 to 100 lines")
+            if args.follow:
+                previous = None
+                while True:
+                    tail = attempts.log_tail(repo, args.job, args.lines, args.stream)
+                    if tail != previous and tail:
+                        progress = json.dumps(tail) if args.json else "\n".join(tail)
+                        print(progress, flush=True)
+                        previous = tail
+                    if attempts.wait(repo, args.job, 0)["state"] in attempts.TERMINAL:
+                        break
+                    time.sleep(0.5)
+                return None, None
+            tail = attempts.log_tail(repo, args.job, args.lines, args.stream)
+            return tail, "\n".join(tail)
+        elif args.command in ("dispatch", "followup", "retry"):
+            note = args.message if args.command == "followup" else args.reason if args.command == "retry" else None
+            result = attempts.dispatch(repo, args.job, args.override_quota, mode=args.command, note=note)
+        elif args.command == "collect":
+            result = attempts.collect(repo, args.job, reparse=args.reparse)
+        else:
+            result = getattr(attempts, args.command)(repo, args.job)
+        return result, f"{result['job'] or 'Any attempt'} · {result['state']}"
+    with closing(project.open_state(args.repo)) as db:
+        repo = args.repo.resolve()
+        if args.command == "retro":
+            result = records.retrospective(repo, args.proposal)
+            return result, json.dumps(result, indent=2)
+        if args.command == "interview":
+            if args.action == "run":
+                result = interviews.run(repo, args.manifest, approved=args.approved,
+                                        override=args.override_quota, model=args.model, new_models=args.new_models)
+            elif args.action == "list":
+                result = interviews.listing(repo)
+            elif args.action == "models":
+                result = interviews.discover(repo, args.provider)
+            elif args.action == "results":
+                _, result = interviews.load(repo, args.run)
+            elif args.action == "compare":
+                result = interviews.comparison(repo, args.run)
+            elif args.action == "grade":
+                result = interviews.grade(repo, args.run, args.file)
+            else:
+                result = interviews.publish(repo, args.run, args.version)
+            return result, json.dumps(result, indent=2)
+        if args.command == "routing":
+            result = routing.report(db, repo)
+            return result, json.dumps(result, indent=2)
+        if args.command == "handoff":
+            if args.action == "start":
+                result = handoffs.start(repo, args.job, args.kind, args.session, args.override_quota)
+                return result, f"{args.job} · share the brief with the selected Claude session · {result.get('brief_file', 'already prepared')}"
+            result = handoffs.finish(repo, args.job, args.result, stopped=args.stopped_confirmed)
+            return result, f"{args.job} · {result['state']} · see collect"
+        if args.command == "feedback":
+            if args.action == "import":
+                result = feedback.ingest(db, feedback.load_export(args.file))
+                return result, f"Imported {result['imported']} comments · {result['duplicates']} duplicates"
+            if args.action == "resolve":
+                return feedback.resolve(db, args.id, args.note), f"{args.id} · resolved"
+            result = feedback.items(db, all_items=args.all)
+            return result, "\n".join(f"{row['id']} · {row['anchor']}" for row in result) or "No feedback"
+        if args.command == "plan" and args.action in ("add", "edit"):
+            with args.file.open(encoding="utf-8") as file:
+                result = project.save_job(db, json.load(file), replace=args.action == "edit")
+            return result, f"{result['id']} · {result['state']}"
+        if args.command == "route":
+            selection = (args.provider, args.model, args.effort, args.reason)
+            if not any(value is not None for value in selection):
+                result = routing.recommend(db, repo, args.job)
+                return result, json.dumps(result, indent=2)
+            if not all(value is not None for value in selection):
+                raise ValueError("Explicit routing requires --provider, --model, --effort and --reason")
+            result = project.route(db, args.job, args.provider, args.model, args.effort, args.reason)
+            return result, f"{args.job} · {args.provider} / {args.model} / {args.effort}"
+        if args.command == "brief":
+            result = project.brief(db, args.job, show=args.show)
+            return result, result.get("content") or f"{args.job} · brief v{result['version']}"
+        if args.command == "claim":
+            result = claim.claim(db, args.repo, args.job)
+            location = result["pr"]["url"] if result["pr"] else result["worktree"]
+            return result, f"{args.job} · claimed · {location}"
+        if args.command == "verify":
+            result = verify.verify(db, repo, args.job)
+            return result, f"{args.job} · verification {result['status']}"
+        if args.command == "trial-merge":
+            result = verify.trial_merge(db, repo, args.left, args.right, args.profile)
+            return result, f"{args.left} + {args.right} · trial merge {result['status']}"
+        if args.command == "ready":
+            result = lifecycle.ready(db, repo, args.job)
+            return result, f"{args.job} · ready · {result['pr']['url']}"
+        if args.command in ("merged", "accept"):
+            result = lifecycle.finalize(db, repo, args.job, report_only=args.command == "accept")
+            note = f" · worktree {result['cleanup']}" if result["cleanup"] else ""
+            return result, f"{args.job} · {result['state']}{note}"
+        result = project.status(db)
+        if args.command == "inspect":
+            entry = next((job for job in result["jobs"] if job["id"] == args.job), None)
+            if entry is None:
+                raise ValueError(f"Unknown job {args.job}")
+            with closing(attempts.connect()) as shared:
+                row = attempts.latest(shared, args.repo.resolve(), args.job)
+                if row is not None:
+                    entry["attempt"] = attempts.summary(row)
+                    entry["result"] = json.loads(row["result"]) if row["result"] else None
+            entry["verification"] = verify.load_report(db, args.job)
+            return entry, json.dumps(entry, indent=2)
+        jobs = [f"{job['id']} · {job['state']} · {job['spec']['title']}" for job in result["jobs"]]
+        return result, "\n".join([result["project"], *jobs])
+
+
+def update_outputs(args, result):
+    command = args.command
+    changes = {"init", "route", "brief", "claim", "dispatch", "followup", "retry", "collect", "cancel", "recover",
+               "verify", "ready", "merged", "accept", "lesson", "handoff"}
+    if (command not in changes and not (command == "plan" and args.action in ("add", "edit"))
+            and not (command == "feedback" and args.action in ("import", "resolve"))):
+        return
+    repo = args.repo.resolve()
+    if command == "route":
+        if args.provider is None:
+            return
+        records.emit(repo, "route", verify.digest(result), args.job,
+                     provider=result["provider"], model=result["model"], effort=result["effort"],
+                     reason=result["reason"])
+    if command not in ("dispatch", "followup", "retry", "collect", "verify", "ready", "merged", "accept"):
+        workspace.snapshot(repo)
+        return
+    job = args.job
+    with closing(project.open_state(repo)) as db:
+        row = project.get_job(db, job)
+        route = json.loads(row["route"]) if row["route"] else {}
+    events = {"dispatch": "dispatch", "followup": "followup", "retry": "retry", "collect": "return", "verify": "verify",
+              "ready": "pr_ready", "merged": "merge", "accept": "accept"}
+    key = result.get("attempt") or result.get("id") or verify.digest(result)
+    fields = {"provider": route.get("provider"), "model": result.get("model") or route.get("model"),
+              "effort": route.get("effort"), "status": result.get("state") or result.get("status")}
+    if command in ("dispatch", "followup", "retry", "collect"):
+        fields["cli_version"] = result.get("cli_version")
+        fields["attempt_mode"] = result.get("mode")
+        fields["prior_attempt"] = result.get("prior_attempt")
+    if command == "collect":
+        fields["usage"] = result["usage"]
+        fields["measurement"] = "reported" if result["usage"] is not None else "unknown"
+        fields["execution_state"] = result["execution_state"]
+        fields["elapsed_seconds"] = result["elapsed_seconds"]
+    if command in ("dispatch", "followup", "retry"):
+        fields["quota_override_reason"] = args.override_quota
+        fields["routing_reason"] = route.get("reason")
+    if command == "verify":
+        fields["verified_head"] = result["head"]
+        fields["scope_violations"] = len(result["scope_violations"])
+    event = "return_reparsed" if command == "collect" and result.get("previous_collection") else events[command]
+    records.emit(repo, event, key, job, **fields)
+    workspace.snapshot(repo)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        result, summary = run(args)
+    except KeyboardInterrupt:
+        return 130
+    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        if args.json:
+            print(json.dumps({"error": str(error)}))
+        else:
+            print(f"agentrun: {error}", file=sys.stderr)
+        return 1
+    try:
+        update_outputs(args, result)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f"agentrun: state saved, derived output could not be updated: {error}", file=sys.stderr)
+    if args.json and result is not None:
+        print(json.dumps(result, allow_nan=False))
+    elif summary is not None:
+        print(summary)
+    return int(args.command in ("verify", "trial-merge") and result["status"] != "pass")

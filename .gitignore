@@ -1,0 +1,6 @@
+.agentrun/
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/

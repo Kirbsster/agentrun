@@ -1,0 +1,307 @@
+# Agent Runner
+
+Agent Runner is a Python 3.11+ CLI for a manager that controls job planning and execution
+explicitly. The current Phase 1 increment supports project initialization, job plans, explicit
+model selection, versioned briefs, job claims, detached workers, verification, human merge
+observation, subscription quota capture, and a static workspace.
+See [Phase 0 findings](PHASE_0_CAPABILITIES.md) for the tested provider interfaces.
+
+## Run locally
+
+Install with `python3 -m pip install -e .` in a virtual environment, or use
+`python3 -m agentrun` from this checkout.
+
+```sh
+agentrun init --repo /path/to/target --project Demo
+agentrun plan --repo /path/to/target add job.json
+agentrun route A1 --repo /path/to/target --provider claude --model haiku --effort low --reason 'Bounded change'
+agentrun brief A1 --repo /path/to/target --show
+agentrun claim A1 --repo /path/to/target
+agentrun status --repo /path/to/target --json
+```
+
+A minimal code job in `job.json` looks like this.
+
+```json
+{
+  "id": "A1",
+  "title": "Handle empty input",
+  "type": "code",
+  "goal": "Return an empty result for an empty input",
+  "milestone": "Parser",
+  "scope": "Parser and existing unit tests",
+  "may_touch": ["src/parser.py", "tests/test_parser.py"],
+  "leave_alone": ["CHANGELOG.md"],
+  "docs": ["README.md"],
+  "acceptance": ["Parser tests pass"]
+}
+```
+
+## Claim a job
+
+Claim uses the target Git repository's `origin/main`. Code jobs require a GitHub.com origin,
+configured Git commit identity, and authenticated `git` and `gh` with branch and PR access.
+Claim reserves the job's scope across the repository, creates a sibling worktree, and opens
+a draft PR from a runner-owned branch. A report-only claim creates a detached worktree without
+a push or PR. The dispatch permission profile will enforce its read-only policy.
+
+If a claim is interrupted, run the same `claim` command to reconcile its worktree, branch,
+and draft PR. The runner preserves unexpected work and reports the obstruction. On a completed
+claim, `status --json` includes the worktree, base commit, claim head, and PR reference.
+
+## Receive Claude subscription quota
+
+Claude Code can pass its documented status-line JSON to a local command. Agent Runner
+stores the reported five-hour and seven-day windows by local account alias, shared across
+projects under the same operating-system user. The status-line receiver reads stdin and
+makes no network call. [Claude Code status line reference](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+
+For a new manager session, attach the receiver with a session-scoped settings override.
+
+```sh
+claude --settings "$(agentrun quota --account manager --claude-settings)"
+agentrun quota --account manager --json
+```
+
+Add your usual Remote Control options to the Claude invocation. Use the same alias for
+sessions using the same subscription. Use a different alias for a different account. The
+receiver is silent. If you already have a custom status line you want to keep, have its script
+send the same stdin JSON to `agentrun quota --account manager --capture-claude-statusline`
+and return its usual display. Ensure `agentrun` is on the Claude process's PATH.
+
+Claude provides these fields after the session's first API response for supported
+subscription plans. A live Claude Code 2.1.336 session delivered both subscription windows
+to this receiver. Missing windows show as unknown. Identical samples and lower readings
+in the same reset window do not renew freshness, because callbacks can replay cached values.
+Readings show as stale after 30 minutes by default and as expired when their reset time
+passes. Adjust the freshness threshold with `--max-age SECONDS`. Use Claude Code's
+interactive `/usage` for a direct subscription view when no recent callback has arrived.
+
+The receiver keeps only quota window values, reset times, the local account alias, and the
+time the sample was first seen. Its database is under
+`${XDG_STATE_HOME:-$HOME/.local/state}/agentrun`. It never reads Claude credentials or
+transcripts. This increment displays quota. Admission and manager reserve enforcement belong
+to the dispatch implementation.
+
+## Read Codex and Antigravity quota
+
+`agentrun quota --provider codex --refresh --json` reads the active ChatGPT account
+through Codex's stdio app-server. `agentrun quota --provider agy --refresh --json`
+uses `agy usage --json`. Omit `--refresh` to read the cached snapshot. These operations
+read provider-reported windows and do not start model turns.
+Admission checks the relevant Antigravity Gemini or third-party quota pool for recognized
+model IDs. It checks all active pools for aliases that do not identify a quota family.
+
+Run the current integration tests with `python3 -m unittest discover -s tests -v`.
+
+## Configure dispatch and verification
+
+Edit the target project's `.agentrun/config.json`; the runner keeps it out of Git. The worker
+entries document that you have selected subscription login and disabled paid overages for that
+account. Use the same account alias across projects that share a subscription. The CLI verifies
+the current login mode for Codex and Claude. Antigravity's CLI does not expose that as a separate
+field, so confirm the account in Antigravity settings.
+
+```json
+{
+  "project_concurrency": 2,
+  "workers": {
+    "claude": {
+      "account": "manager",
+      "subscription_only": true,
+      "allowed_tools": ["Bash(git status*)", "Bash(git diff*)", "Bash(git add*)", "Bash(git commit*)"]
+    },
+    "codex": {"account": "codex", "subscription_only": true},
+    "agy": {"account": "agy", "subscription_only": true}
+  },
+  "verification": {
+    "profiles": {"standard": [{"id": "unit", "argv": ["python3", "-m", "unittest", "discover"]}]},
+    "mandatory": [],
+    "generated": ["build"],
+    "known_flaky": [],
+    "flake_repeats": 2
+  },
+  "workspace": {"title": "Project status", "public_jobs": {"A1": {"title": "Handle empty input"}}}
+}
+```
+
+Put global and account concurrency, quota soft and hard thresholds, the Claude manager reserve,
+and an optional per-attempt percentage reservation in
+`${XDG_STATE_HOME:-$HOME/.local/state}/agentrun/policy.json`. The defaults are four global
+workers, two workers per account, 85% soft usage, 95% hard usage, 15% Claude reserve, and zero
+estimated reservation. Set `global_concurrency`, `account_concurrency`,
+`soft_used_percentage`, `hard_used_percentage`, `claude_manager_reserve_percentage`,
+`reservation_percentage`, and `quota_max_age_seconds` there as needed. Claude's status-line
+capture supplies its cached windows. Codex and Antigravity refresh before dispatch by default.
+An unknown or soft-limited reading requires `--override-quota "reason"`; known hard limits
+and concurrency rules still apply.
+Optional per-worker `commit_trailer` and `pr_footer` settings provide attribution. An explicit
+empty Claude `commit_trailer` suppresses its default commit trailer when a profile requires an
+exact Git command.
+
+Test commands are trusted repository-owner input. Configure each as an argument array and use
+a separate `rerun_argv` when you have a command that isolates the failure. Reruns that all pass
+are classified as a known flake only for configured command IDs. A matching failing command
+on main is reported as `baseline_also_failed` and still blocks readiness because the runner
+cannot infer that the same individual tests failed. Test output runs in disposable worktrees.
+Set `verification.allow_empty` explicitly for code projects whose verification is limited
+to the mandatory Git checks.
+
+```sh
+agentrun dispatch A1
+agentrun wait A1
+agentrun collect A1
+agentrun verify A1
+agentrun ready A1
+# After the human merges A1 in GitHub
+agentrun merged A1
+```
+
+If a saved reply failed collection and a parser change addresses the failure, use
+`agentrun collect A1 --reparse` to process the same output and retain the earlier result.
+
+A report-only worker writes `report.md` into the per-attempt artifact directory and
+receives the detached source snapshot as an input path. Review the artifact locally,
+then call `agentrun accept JOB`. Acceptance records its path, digest, and attempt ID.
+
+Use `agentrun dashboard --watch` in a separate tmux pane next to the interactive manager.
+Reattach with `tmux attach` after SSH reconnects. Running attempts have their own detached
+supervisors. `agentrun recover` marks a dead supervisor's attempt interrupted, and terminates
+a still-identifiable owned worker group. It does not relaunch the job. Logs and metrics remain
+under `.agentrun/logs/` and `.agentrun/metrics/`.
+
+## Workspace
+
+`agentrun workspace build` writes a self-contained HTML snapshot. Enable approved project
+titles, summaries, and designs in the workspace configuration before publishing. The HTML
+uses stable element IDs and excludes raw worker output, prompts, local paths, and source files.
+`agentrun workspace publish` reports the file, previous artifact version, and content hash.
+The manager publishes privately using Claude's Artifact tools and records the result with
+`--record-slug`, `--record-version`, `--record-hash`, and `--private-confirmed`.
+`agentrun workspace serve` provides a read-only loopback view at port 8765 by default. To view
+it from a workstation, forward the port over authenticated SSH, for example
+`ssh -L 8765:127.0.0.1:8765 user@host`. Artifact annotations and ingestion are Phase 2.
+
+## Verification and operating limits
+
+Run `python3 -m unittest discover -s tests -v` for the default suite. Provider and GitHub test
+fixtures use local processes and a test Git origin. The live Phase 0 smoke tests and live Claude
+quota check are recorded in [PHASE_0_CAPABILITIES.md](PHASE_0_CAPABILITIES.md).
+After approving one subscription turn with overages disabled, run an opt-in report-permission
+probe with `AGENTRUN_LIVE_APPROVED=1 AGENTRUN_LIVE_PROVIDER=claude python3 -m unittest discover -s tests -p test_live.py -v`.
+Supported provider names are `claude`, `agy`, and `codex`.
+
+- The supervisor currently targets Linux and uses PID start time plus boot identity for signals.
+  Provider descendants that deliberately leave the supervised process group are outside the
+  cancellation guarantee.
+- Worktrees are not security sandboxes. Worker CLI profiles and a reduced environment limit
+  permissions. Use a dedicated OS user or VM when the repositories or workers are untrusted.
+  Claude passed a live linked-worktree test with explicit Edit, Git add, and Git commit rules.
+  Antigravity code permissions still need a live linked-worktree smoke test.
+- Codex's Linux sandbox fails to start on the probed host because of a Bubblewrap restriction.
+  Dispatch checks protected startup before launching a worker. `allow_git_metadata` for Codex is an explicit
+  human-approved worker setting and grants access to the common Git directory.
+- A live private GitHub scratch pilot confirmed empty-commit draft creation, PR readiness,
+  human merge observation, and worktree cleanup. Private Artifact publication still requires
+  confirmation in the manager session.
+
+## Phase 2 workflows
+
+### Continue work or check an integration
+
+Set `attempt_limit` in the job specification before claiming it. Each dispatch, follow-up,
+retry, and external handoff counts toward that limit. Collect an attempt before continuing.
+
+```sh
+agentrun followup A1 'Add the missing edge-case coverage'
+agentrun retry A1 --reason 'Start a fresh provider session'
+agentrun trial-merge A1 B2 --profile fast
+```
+
+A follow-up reuses the exact session ID. A retry keeps the existing claim and starts a fresh
+provider session, preserving committed work and prior attempt artifacts. Local changes block a new
+attempt until the manager addresses them. A trial merge evaluates both collected heads against a
+fresh main, then runs the selected suite on temporary commits. It leaves the job branches and
+readiness state alone. Verification profiles can be arrays of commands or objects such as
+`{"inherits":["fast"],"commands":[{"id":"integration","argv":["python3","-m","unittest","discover","-s","tests"]}]}`.
+Mandatory checks apply to inherited profiles and trial merges.
+
+### Hand work to an existing Claude session
+
+Add `"handoffs": ["interactive"]` to the approved Claude worker profile. Include `"cloud"`
+only for jobs with a cloud session restricted to the reserved branch. `agentrun handoff start
+A1 --kind interactive --session SESSION` prepares a brief file. The manager shares it with the
+selected session and brings back a JSON receipt with `session_id`, `reply`, and optional
+`model` and `usage`. A cloud receipt also provides `head`, the exact commit published to the
+reserved remote branch. Agent Runner checks the commit, branch, and scope before fast-forwarding
+its local claim. The ordinary verification and readiness checks still apply.
+
+Use `agentrun handoff finish A1 --result receipt.json` and then `agentrun collect A1`.
+For external work that was stopped in Claude, use `handoff finish A1 --stopped-confirmed`.
+An external attempt holds an admission slot until the manager records its result or confirms
+that it stopped. Timeouts and cancellation requests are displayed for manager action.
+
+### Run and review a model interview
+
+Use `agentrun interview models --provider codex` or `--provider agy` to discover installed
+provider model choices. Claude's account-specific model list is available in its interactive
+`/model` picker.
+
+Provide a manifest with the suite name, exact provider/model/effort choices, and tasks. Each
+task specifies an ID, complexity level 1–5, fixture directory relative to the manifest, prompt,
+and kind `code` or `review`. Keep held-out tests with the independent grader. The runner
+copies and fingerprints regular fixture files, and runs attempts sequentially in fresh working
+directories. Configure `repeats`, `runtime_seconds`, `max_turns`, and `max_wall_seconds`
+in the manifest. The approved run shares operational admission limits.
+
+```sh
+agentrun interview run suite.json
+agentrun interview run suite.json --approved --model MODEL
+agentrun interview results RUN_ID
+agentrun interview grade RUN_ID grades.json
+agentrun interview compare RUN_ID
+agentrun interview publish RUN_ID --version reviewed-v1
+```
+
+The first command previews the run. Use `--all` to run the full manifest or `--new-models`
+to select provider/model/effort combinations absent from published profiles. Supplying
+`--approved` starts subscription turns. The grader's JSON is
+`{"grades":{"ATTEMPT_ID":{"score":0.8,"mandatory_pass":true}}}`. Aggregate results retain
+sample sizes, resolved model IDs where reported, provider-specific token breakdowns, and
+unknowns. The published version is immutable. The repository supplies the interview fixtures
+and grading evidence.
+
+### Recommend a route and review policy
+
+In project configuration, set `routing.profile` to a reviewed version and provide
+`routing.candidates`. Each candidate names a provider, model, and effort. Optional fields
+include `tools`, `max_complexity`, and an ordinal `cost_rank` from 1 (lower cost) to 10.
+`agentrun route A1` previews a recommendation, available alternatives, and the budget evidence.
+Use the existing explicit route flags to apply a selection. `agentrun routing report` lists
+recorded selections and the active profile. To roll back, select a previous published version.
+`agentrun retro --proposal proposed-settings.json` shows lessons, operational event counts,
+and a unified policy diff for review.
+
+### Import feedback and use the terminal dashboard
+
+Record each private artifact publication with its slug, version, and hash. Export comments in
+the following format using the anchor from the published page.
+
+```json
+{"artifact_slug":"project","artifact_version":"v1","comments":[
+  {"thread_id":"thread1","comment_id":"comment1","anchor":"job-A1","body":"Check this assumption"}
+]}
+```
+
+Use `agentrun feedback import export.json`, `agentrun feedback list --json`, and
+`agentrun feedback resolve COMMENT_ID --note 'Addressed in the brief'`. Imports deduplicate
+comments and validate their recorded anchors. The public snapshot displays an open-comment count.
+The manager handles any external replies.
+
+Install the optional dashboard with `python3 -m pip install -e '.[tui]'` and run
+`agentrun dashboard --interactive`. The standard `dashboard --watch` works with the core
+dependencies. `agentrun tmux --name my-project` opens a detached shell and dashboard.
+
+Phase 2 local validation uses fake providers and disposable Git repositories. Claude and
+Antigravity report-only permissions also passed approved live pilots. Real Claude interactive and
+cloud handoffs and artifact comment export require further live checks.

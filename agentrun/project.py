@@ -1,0 +1,266 @@
+"""Project state, validated job plans, routes and versioned briefs."""
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path, PurePosixPath
+
+PROVIDERS = ("claude", "codex", "agy")
+JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+TEXT_FIELDS = ("id", "title", "type", "goal", "milestone", "scope")
+LIST_FIELDS = ("depends_on", "may_touch", "leave_alone", "docs", "acceptance", "required_tools")
+SCORED_FIELDS = ("scope_size", "ambiguity", "risk", "verifiability", "independence")
+
+
+def json_text(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False)
+
+
+def open_state(repo, *, create=False):
+    root = Path(repo).resolve()
+    directory = root / ".agentrun"
+    if directory.is_symlink():
+        raise ValueError("Project state directory must not be a symlink")
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        try:
+            with (directory / ".gitignore").open("x", encoding="utf-8") as file:
+                file.write("*\n")
+        except FileExistsError:
+            pass
+        fd = os.open(directory / "state.sqlite3", os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+    path = directory / "state.sqlite3"
+    if path.is_symlink():
+        raise ValueError("Project state file must not be a symlink")
+    if not path.is_file():
+        raise ValueError(f"No Agent Runner project at {root}. Run agentrun init first.")
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def init(repo, name):
+    from . import policy
+
+    with closing(open_state(repo, create=True)) as db, db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS project (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), name TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, spec TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'planned',
+                route TEXT
+            );
+            CREATE TABLE IF NOT EXISTS briefs (
+                job_id TEXT NOT NULL REFERENCES jobs(id), version INTEGER NOT NULL,
+                content TEXT NOT NULL, digest TEXT NOT NULL,
+                PRIMARY KEY (job_id, version)
+            );
+        """)
+        db.execute("INSERT OR IGNORE INTO project VALUES (1, ?)", (name,))
+        config = Path(repo).resolve() / ".agentrun/config.json"
+        try:
+            with config.open("x", encoding="utf-8") as file:
+                json.dump(policy.DEFAULT_PROJECT, file, indent=2)
+                file.write("\n")
+        except FileExistsError:
+            pass
+        return {"repo": str(Path(repo).resolve()), "project": db.execute("SELECT name FROM project").fetchone()[0]}
+
+
+def validate_job(spec):
+    if not isinstance(spec, dict):
+        raise ValueError("Job specification must be a JSON object")
+    for key in TEXT_FIELDS:
+        if not isinstance(spec.get(key), str) or not spec[key].strip():
+            raise ValueError(f"{key} must be a nonempty string")
+    if not JOB_ID.fullmatch(spec["id"]):
+        raise ValueError("Invalid job ID")
+    if spec["type"] not in ("code", "design", "investigation", "review"):
+        raise ValueError("type must be code, design, investigation or review")
+
+    normalized = dict(spec)
+    for key in LIST_FIELDS:
+        values = spec.get(key, [])
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
+            raise ValueError(f"{key} must be a list of nonempty strings")
+        if len(set(values)) != len(values):
+            raise ValueError(f"{key} has duplicate entries")
+        normalized[key] = values
+    for key in ("may_touch", "leave_alone", "docs"):
+        for value in normalized[key]:
+            path = PurePosixPath(value)
+            if path.is_absolute() or not path.parts or ".." in path.parts or "\\" in value or "\0" in value:
+                raise ValueError(f"{key} must use repository-relative paths")
+            if path.parts[0] in (".git", ".agentrun"):
+                raise ValueError(f"{key} cannot include Git metadata or runner state")
+    if not normalized["acceptance"]:
+        raise ValueError("At least one acceptance check is required")
+    if spec["type"] == "code" and not normalized["may_touch"]:
+        raise ValueError("Code jobs require may_touch paths")
+    for key in ("complexity", *SCORED_FIELDS):
+        value = spec.get(key, 3)
+        if type(value) is not int or not 1 <= value <= 5:
+            raise ValueError(f"{key} must be an integer from 1 to 5")
+        normalized[key] = value
+    for key, default in (("runtime_seconds", 7200), ("attempt_limit", 1)):
+        value = spec.get(key, default)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"{key} must be a positive integer")
+        normalized[key] = value
+    for key in ("token_budget", "escalation_limit"):
+        value = spec.get(key)
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"{key} must be a nonnegative integer or null")
+    profile = spec.get("verification_profile", "standard")
+    if not isinstance(profile, str) or not JOB_ID.fullmatch(profile):
+        raise ValueError("Invalid verification_profile")
+    normalized["verification_profile"] = profile
+    return normalized
+
+
+def validate_dependencies(graph):
+    pending = {}
+    dependents = {job_id: [] for job_id in graph}
+    for job_id, deps in graph.items():
+        for dependency in deps:
+            if dependency not in dependents:
+                raise ValueError(f"Unknown dependency {dependency} for {job_id}")
+            dependents[dependency].append(job_id)
+        pending[job_id] = len(deps)
+    ready = [job_id for job_id, count in pending.items() if count == 0]
+    seen = 0
+    while ready:
+        seen += 1
+        for dependent in dependents[ready.pop()]:
+            pending[dependent] -= 1
+            if pending[dependent] == 0:
+                ready.append(dependent)
+    if seen != len(graph):
+        raise ValueError("Job graph contains a dependency cycle")
+
+
+def get_job(db, job_id):
+    row = db.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        raise ValueError(f"Unknown job {job_id}")
+    return row
+
+
+def save_job(db, spec, *, replace=False):
+    spec = validate_job(spec)
+    key = spec["id"]
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        existing = db.execute("SELECT * FROM jobs WHERE id = ?", (key,)).fetchone()
+        if existing and existing["spec"] == json_text(spec):
+            return {"id": key, "state": existing["state"]}
+        if bool(existing) != replace:
+            raise ValueError(f"Job {key} {'already exists' if existing else 'does not exist'}")
+        if existing and existing["state"] not in ("planned", "briefed"):
+            raise ValueError("Only planned and briefed jobs can be edited")
+        graph = {
+            row["id"]: json.loads(row["spec"])["depends_on"]
+            for row in db.execute("SELECT id, spec FROM jobs")
+        }
+        graph[key] = spec["depends_on"]
+        validate_dependencies(graph)
+        db.execute("""
+            INSERT INTO jobs (id, spec) VALUES (?, ?)
+            ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, state = 'planned', route = NULL
+        """, (key, json_text(spec)))
+    return {"id": key, "state": "planned"}
+
+
+def route(db, job_id, provider, model, effort, reason):
+    if provider not in PROVIDERS or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model) or not JOB_ID.fullmatch(effort):
+        raise ValueError("Provider, model and effort must be nonempty identifiers")
+    if not reason.strip():
+        raise ValueError("Route reason is required")
+    selection = {"provider": provider, "model": model, "effort": effort,
+                 "reason": reason, "source": "manager_selection"}
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = get_job(db, job_id)
+        if row["state"] not in ("planned", "briefed"):
+            raise ValueError("Job route is locked after claim")
+        if row["route"] != json_text(selection):
+            db.execute("UPDATE jobs SET route = ?, state = 'planned' WHERE id = ?",
+                       (json_text(selection), job_id))
+    return {"id": job_id, **selection}
+
+
+def brief(db, job_id, *, show=False):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = get_job(db, job_id)
+        if row["state"] not in ("planned", "briefed") or not row["route"]:
+            raise ValueError("Job must have an explicit route and be planned or briefed")
+        spec = json.loads(row["spec"])
+        selection = json.loads(row["route"])
+        docs = ", ".join(spec["docs"]) or "(none specified)"
+        output = [
+            f"# {job_id} · {spec['title']}",
+            f"Objective: {spec['goal']}",
+            f"Scope: {spec['scope']}",
+            f"Read applicable repository rules and: {docs}",
+            "Update every call site within approved ownership. Request a scope amendment if a caller is outside it.",
+            "Do not change shared documentation unless it appears in may-touch.",
+            "Keep outputs job-local. Do not publish, merge, or launch additional agents.",
+            f"Worker: {selection['provider']} / {selection['model']} / {selection['effort']}",
+        ]
+        if spec["required_tools"]:
+            output.append("Required tools: " + ", ".join(spec["required_tools"]))
+        if spec["type"] != "code":
+            output.append("Report-only job. Produce the requested report without modifying the target repository.")
+        for key, label in (("may_touch", "May touch"), ("leave_alone", "Leave alone"), ("acceptance", "Acceptance checks")):
+            output.extend(["", f"## {label}", *[f"- {item}" for item in spec[key]]])
+        output.extend([
+            "", "Return at most four lines with these fields:",
+            "COMMITS|PR: commit IDs, PR reference, or none",
+            "STATUS: outcome",
+            "TESTS: suite N passed [M failed] [K skipped]; other-suite N passed, or none",
+            "UNSURE: unresolved issues or none",
+        ])
+        content = "\n".join(output) + "\n"
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        previous = db.execute(
+            "SELECT version, digest FROM briefs WHERE job_id = ? ORDER BY version DESC LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        if previous and previous["digest"] == digest:
+            version = previous["version"]
+        else:
+            version = previous["version"] + 1 if previous else 1
+            db.execute("INSERT INTO briefs VALUES (?, ?, ?, ?)", (job_id, version, content, digest))
+        db.execute("UPDATE jobs SET state = 'briefed' WHERE id = ?", (job_id,))
+    result = {"id": job_id, "state": "briefed", "version": version, "sha256": digest}
+    if show:
+        result["content"] = content
+    return result
+
+
+def status(db):
+    jobs = []
+    claim_table = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'job_claims'").fetchone()
+    claims = {} if claim_table is None else {
+        row["job_id"]: json.loads(row["details"])
+        for row in db.execute("SELECT job_id, details FROM job_claims")
+    }
+    completion_table = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'completions'").fetchone()
+    completions = {} if completion_table is None else {
+        row["job"]: json.loads(row["details"])
+        for row in db.execute("SELECT job, details FROM completions")
+    }
+    for row in db.execute("SELECT * FROM jobs ORDER BY id"):
+        jobs.append({
+            "id": row["id"], "state": row["state"],
+            "spec": json.loads(row["spec"]),
+            "route": json.loads(row["route"]) if row["route"] else None,
+            "claim": claims.get(row["id"]),
+            "completion": completions.get(row["id"]),
+        })
+    return {"project": db.execute("SELECT name FROM project").fetchone()[0], "jobs": jobs}
