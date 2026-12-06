@@ -11,7 +11,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agentrun import project, quota, workspace
+from agentrun import attempts, project, quota, workspace
+
+
+AGY_USAGE = {
+    "input_tokens": 64158, "output_tokens": 10834, "thinking_tokens": 7341,
+    "cache_read_tokens": 492713, "total_tokens": 74992,
+}
+CODEX_USAGE = {
+    "input_tokens": 1100433, "cached_input_tokens": 1049472, "cache_write_input_tokens": 0,
+    "output_tokens": 17505, "reasoning_output_tokens": 6123,
+}
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -169,6 +179,48 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(snapshot["quota"]["codex"], [window | {"status": "observed"}])
         self.assertIn('class="quota-track observed soft"', rendered)
 
+    def test_state_normalizes_each_attempt_and_preserves_existing_fields(self):
+        spec = {
+            "id": "A1", "title": "Private title", "type": "code", "goal": "Render usage",
+            "milestone": "M1", "scope": "Workspace", "acceptance": ["Usage is visible"],
+            "may_touch": ["agentrun/workspace.py"],
+        }
+        with contextlib.closing(project.open_state(self.repo)) as db:
+            project.save_job(db, spec)
+            project.route(db, "A1", "agy", "gemini-pro", "low", "Fixture")
+        with contextlib.closing(attempts.connect()) as db, db:
+            db.executemany(
+                "INSERT INTO attempts (id, repo, job, provider, account, route, profile, brief_version, "
+                "state, created, deadline, reserve, finished, result) "
+                "VALUES (?, ?, 'A1', 'agy', 'test', ?, ?, 1, 'exited', ?, 600, 0, ?, ?)",
+                [(str(index), str(self.repo), json.dumps({"model": "gemini-pro", "effort": "low"}),
+                  json.dumps({"mode": mode}), index * 100, index * 100 + 80, json.dumps(result))
+                 for index, (mode, result) in enumerate([
+                     ("dispatch", {"usage": AGY_USAGE, "model": "gemini-pro-preview", "private": "private result"}),
+                     ("retry", {"usage": {}}),
+                 ], 1)],
+            )
+        snapshot = workspace.state(self.repo, {"public_jobs": {"A1": {"title": "Public title"}}})
+        job = snapshot["jobs"][0]
+        self.assertEqual(job["usage"], {})
+        self.assertEqual(job["model"], "gemini-pro")
+        first, second = job["attempt_measurements"]
+        self.assertEqual(first, {
+            "mode": "dispatch", "elapsed_seconds": 80, "reported_tokens": 74992,
+            "provider": "agy", "model": "gemini-pro-preview", "normalized_usage": {
+                "fresh_input": 64158, "cached_input": 492713, "output": 3493, "reasoning": 7341,
+                "total": 567705, "reported_total": 74992,
+            },
+        })
+        self.assertEqual(second, {
+            "mode": "retry", "elapsed_seconds": 80, "reported_tokens": None,
+            "provider": "agy", "model": "gemini-pro", "normalized_usage": {},
+        })
+        rendered = workspace.render(snapshot)
+        self.assertIn("Public title", rendered)
+        self.assertNotIn("Private title", rendered)
+        self.assertNotIn("private result", json.dumps(snapshot))
+
 
 class WorkspaceRenderTests(unittest.TestCase):
     def setUp(self):
@@ -195,6 +247,88 @@ class WorkspaceRenderTests(unittest.TestCase):
 
     def _bars(self, panel):
         return panel.split('<div class="quota-key">', 1)[0].split('<div class="quota-window">')[1:]
+
+    def test_normalization_preserves_reported_zero_and_handles_provider_aliases(self):
+        self.assertEqual(workspace.normalized_usage(CODEX_USAGE), {
+            "fresh_input": 50961, "cached_input": 1049472, "cache_write": 0,
+            "output": 11382, "reasoning": 6123, "total": 1117938,
+        })
+        self.assertEqual(workspace.normalized_usage({
+            "input_tokens": 80, "cache_read_input_tokens": 70, "cache_creation_input_tokens": 9,
+        }), {"fresh_input": 80, "cached_input": 70, "cache_write": 9, "total": 159})
+        self.assertEqual(workspace.normalized_usage({
+            "cached_input_tokens": 0, "cache_read_tokens": 18, "thinking_tokens": 8,
+            "reasoning_output_tokens": 0, "output_tokens": 10,
+        }), {"cached_input": 0, "output": 10, "reasoning": 0, "total": 10})
+        self.assertEqual(workspace.normalized_usage({}), {})
+
+    def test_cards_comparison_and_quota_share_model_colours(self):
+        pr = "https://github.com/example/repo/pull/42"
+        base = {"title": "Example job", "summary": "", "state": "ready", "pr": pr, "depends_on": [],
+                "attempt_state": "exited", "provider": "codex", "model": "gpt-6.2-sol"}
+        self.snapshot["jobs"] = [
+            base | {"id": "A1", "usage": CODEX_USAGE, "attempt_measurements": [
+                {"mode": "dispatch", "elapsed_seconds": 82, "normalized_usage": workspace.normalized_usage(CODEX_USAGE)},
+                {"mode": "retry", "elapsed_seconds": 10, "normalized_usage": {}},
+            ]},
+            base | {"id": "A2", "pr": None, "model": "gpt-6.2-astra", "usage": {"input_tokens": 558969}},
+            base | {"id": "A3", "pr": None, "provider": "agy", "model": "gemini-pro", "usage": AGY_USAGE},
+            base | {"id": "A4", "pr": None, "usage": {}},
+        ]
+        rendered = workspace.render(self.snapshot)
+        card = rendered.split('id="job-A1">', 1)[1].split("</details>", 1)[0]
+        summary, body = card.split("</summary>", 1)
+        for fragment in ('>A1</strong>', 'Example job', 'class="badge state-complete">ready',
+                         'codex / gpt-6.2-sol', '1.1M tokens', '1m 32s elapsed', f'href="{pr}"'):
+            self.assertIn(fragment, summary)
+        self.assertEqual(re.findall(r'class="token-segment (\w+)"', body),
+                         ["fresh_input", "cached_input", "cache_write", "output", "reasoning"])
+        for name, count in (("Fresh input", "50,961"), ("Cached input", "1,049,472"), ("Cache write", "0"),
+                            ("Output excluding reasoning", "11,382"), ("Reasoning / thinking", "6,123")):
+            self.assertIn(f'{name} <span class="token-count">{count}</span>', body)
+        self.assertIn('>usage unknown</p>', body)
+        agy_card = rendered.split('id="job-A3">', 1)[1].split("</details>", 1)[0]
+        self.assertNotIn('class="token-key cache_write"', agy_card)
+        self.assertIn('Provider-reported total <span class="token-count">74,992</span>', agy_card)
+        self.assertIn('>usage unknown</span>', rendered.split('id="job-A4">', 1)[1])
+
+        chart = rendered.split('class="comparison"', 1)[1].split("</section>", 1)[0]
+        self.assertIn("Shared scale from 0 to 1,117,938 tokens", chart)
+        rows = chart.split('<li>')[1:]
+        self.assertEqual(len(rows), 3)
+        for row, job_id, amount in zip(rows, ("A1", "A2", "A3"), ("1,117,938", "558,969", "567,705")):
+            self.assertIn(f'href="#job-{job_id}"', row)
+            self.assertIn(f'>{amount}</span>', row)
+        self.assertIn("--width:100%", rows[0])
+        self.assertIn("--width:50%", rows[1])
+        panel = self._panel(rendered, "codex")
+        self.assertIn('class="model-legend" aria-label="Workspace models"', panel)
+        styles = {name: style for style, name in re.findall(
+            r'class="badge model-colour provider-codex" style="([^"]+)">([^<]+)</span>', panel)}
+        sol, astra = styles["codex / gpt-6.2-sol"], styles["codex / gpt-6.2-astra"]
+        self.assertNotEqual(sol, astra)
+        self.assertIn(f'provider-codex" style="{sol}"', summary)
+        self.assertIn(f'<li class="model-colour provider-codex" style="{sol}"', body)
+        self.assertIn(f'class="token-segment model-colour provider-codex" style="{sol};', rows[0])
+        self.assertIn(f'class="token-segment model-colour provider-codex" style="{astra};', rows[1])
+
+    def test_older_snapshot_keeps_reported_totals_and_latest_breakdown(self):
+        self.snapshot["jobs"] = [{
+            "id": "A1", "title": "Example job", "summary": "", "state": "running", "pr": None,
+            "depends_on": [], "attempt_state": "running", "provider": "agy", "model": "gemini-pro",
+            "usage": AGY_USAGE, "attempt_measurements": [
+                {"mode": "dispatch", "elapsed_seconds": 90, "reported_tokens": 1000},
+                {"mode": "followup", "elapsed_seconds": 30, "reported_tokens": 74992},
+            ],
+        }]
+        self.snapshot["workers"] = {"A1": {"started_at": 7200, "state": "running", "provider": "agy"}}
+        rendered = workspace.render(self.snapshot)
+        self.assertIn('Started <time datetime="1970-01-01T02:00:00+00:00">02:00 UTC</time>', rendered)
+        self.assertIn("2m 0s elapsed in earlier attempts", rendered)
+        self.assertIn(">568.7k tokens</span>", rendered)
+        self.assertIn("Includes provider-reported totals where a breakdown was unavailable.", rendered)
+        self.assertIn('Provider-reported total <span class="token-count">1,000</span>', rendered)
+        self.assertIn('Normalized total <span class="token-count">567,705</span>', rendered)
 
     def test_render_omits_empty_milestone_placeholder_and_renders_milestones(self):
         rendered = workspace.render(self.snapshot)

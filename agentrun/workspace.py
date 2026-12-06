@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import attempts, feedback, policy, project, provider_quota, quota, records
+from . import adapters, attempts, feedback, policy, project, provider_quota, quota, records
 
 
 GITHUB_PR = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+")
@@ -50,6 +50,32 @@ def read_settings(repo):
     if not isinstance(config, dict):
         raise ValueError("Workspace configuration must be an object")
     return config
+
+
+TOKEN_SEGMENTS = (
+    ("fresh_input", "Fresh input"), ("cached_input", "Cached input"),
+    ("cache_write", "Cache write"), ("output", "Output excluding reasoning"),
+    ("reasoning", "Reasoning / thinking"),
+)
+
+
+def normalized_usage(value):
+    raw = adapters.tokens(value) or {}
+    included_cache = raw.get("cached_input_tokens")
+    included_reasoning = raw.get("reasoning_output_tokens", raw.get("thinking_tokens"))
+    input_count, output_count = raw.get("input_tokens"), raw.get("output_tokens")
+    counts = {
+        "fresh_input": None if input_count is None else max(0, input_count - (included_cache or 0)),
+        "cached_input": raw.get("cached_input_tokens", raw.get("cache_read_tokens", raw.get("cache_read_input_tokens"))),
+        "cache_write": raw.get("cache_write_input_tokens", raw.get("cache_creation_input_tokens")),
+        "output": None if output_count is None else max(0, output_count - (included_reasoning or 0)),
+        "reasoning": included_reasoning,
+        "reported_total": raw.get("total_tokens"),
+    }
+    components = [counts[key] for key in ("fresh_input", "cached_input", "cache_write")] + [output_count]
+    if any(count is not None for count in components):
+        counts["total"] = sum(count for count in components if count is not None)
+    return {key: count for key, count in counts.items() if count is not None}
 
 
 def state(repo, config):
@@ -96,18 +122,20 @@ def state(repo, config):
             approved = public.get(key, {})
             approved = approved if isinstance(approved, dict) else {}
             rows = list(shared.execute(
-                "SELECT created, finished, result, profile FROM attempts WHERE repo = ? AND job = ? "
+                "SELECT created, finished, result, profile, provider, route FROM attempts WHERE repo = ? AND job = ? "
                 "ORDER BY created, id", (str(repo), key),
             ))
-            row = rows[-1] if rows else None
-            result = json.loads(row["result"]) if row is not None and row["result"] else {}
             measurements = []
+            result = {}
             for attempt in rows:
-                collected = json.loads(attempt["result"]) if attempt["result"] else {}
-                total = (collected.get("usage") or {}).get("total_tokens")
+                result = json.loads(attempt["result"]) if attempt["result"] else {}
+                usage = normalized_usage(result.get("usage"))
                 measurements.append({
                     "mode": json.loads(attempt["profile"]).get("mode", "dispatch"),
-                    "reported_tokens": total,
+                    "reported_tokens": usage.get("reported_total"),
+                    "normalized_usage": usage,
+                    "provider": attempt["provider"],
+                    "model": label(result.get("model") or json.loads(attempt["route"]).get("model")),
                     "elapsed_seconds": (max(0, attempt["finished"] - attempt["created"])
                                         if attempt["finished"] is not None else None),
                 })
@@ -269,7 +297,7 @@ def quota_bar(name, row, soft, hard, reserve):
     )
 
 
-def render_quota(data):
+def render_quota(data, model_legend=None):
     thresholds = policy.DEFAULT_SHARED | data.get("quota_thresholds", {})
     soft, hard, manager = (policy.percentage(thresholds, key) for key in QUOTA_THRESHOLDS)
     panels = []
@@ -293,10 +321,11 @@ def render_quota(data):
         pools = f'<ul class="quota-extra" aria-label="Other quota pools">{"".join(extra)}</ul>' if extra else ""
         reserve_key = (f'<span class="key key-reserve">Manager reserve {reserve:g}%</span>'
                        if reserve is not None else "")
+        models = (model_legend or {}).get(provider, "")
         panels.append(
             f'<article class="panel quota-panel" id="quota-{provider}"><h2>{name}</h2>{bars}'
             f'<div class="quota-key"><span class="key key-soft">Soft {soft:g}%</span>'
-            f'<span class="key key-hard">Hard {hard:g}%</span>{reserve_key}</div>{pools}</article>'
+            f'<span class="key key-hard">Hard {hard:g}%</span>{reserve_key}</div>{pools}{models}</article>'
         )
     return '<section aria-label="Quota"><div class="quota-grid">' + "".join(panels) + '</div></section>'
 
@@ -316,6 +345,13 @@ WORKSPACE_STYLE = """
   --soft: #9b5b09;
   --hard: #ac3345;
   --tick-halo: #fff;
+  --hue-codex: 213;
+  --hue-claude: 24;
+  --hue-agy: 282;
+  --hue-neutral: 160;
+  --model-lightness: 34%;
+  --pattern-light: #fff;
+  --pattern-dark: #000;
   --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
@@ -331,6 +367,7 @@ WORKSPACE_STYLE = """
     --soft: #f1b964;
     --hard: #ff8e9d;
     --tick-halo: #15211d;
+    --model-lightness: 59%;
   }
 }
 * { box-sizing: border-box; }
@@ -350,10 +387,17 @@ a { color: var(--accent); }
 .quota-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .workspace-grid { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: start; }
 .panel { background: var(--panel); border: 1px solid var(--border); border-radius: .65rem; padding: 1rem; }
-.quota-panel { border-top: 3px solid var(--accent); }
+.provider-codex, #quota-codex { --provider-hue: var(--hue-codex); }
+.provider-claude, #quota-claude { --provider-hue: var(--hue-claude); }
+.provider-agy, #quota-agy { --provider-hue: var(--hue-agy); }
+.model-colour, .quota-panel {
+  --model-colour: hsl(var(--provider-hue, var(--hue-neutral)) var(--model-saturation, 70%)
+                      calc(var(--model-lightness) + var(--model-shade, 6%)));
+}
+.quota-panel { border-top: 3px solid var(--model-colour); }
 .quota-window + .quota-window { margin-top: 1rem; }
 .quota-track {
-  --fill: var(--accent);
+  --fill: var(--model-colour);
   position: relative;
   height: .85rem;
   margin: 0 1px .5rem;
@@ -362,8 +406,8 @@ a { color: var(--accent); }
   border-radius: .2rem;
 }
 .quota-fill { display: block; height: 100%; background: var(--fill); border-radius: .12rem; }
-.quota-track.soft { --fill: var(--soft); }
-.quota-track.hard { --fill: var(--hard); }
+.quota-track.soft ~ .quota-values .quota-level { color: var(--soft); }
+.quota-track.hard ~ .quota-values .quota-level { color: var(--hard); }
 .quota-track.stale .quota-fill, .quota-track.expired .quota-fill {
   background: repeating-linear-gradient(135deg, var(--fill) 0 2px, var(--track) 2px 6px);
 }
@@ -414,52 +458,228 @@ progress, meter { accent-color: var(--accent); max-width: 100%; }
 progress { display: block; width: 100%; height: .8rem; }
 details { margin: .6rem 0; padding: 0 .75rem; border: 1px solid var(--border); border-radius: .35rem; background: var(--surface); }
 summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 650; }
-small { display: block; font-size: .875rem; font-weight: normal; color: var(--muted); }
 .details-body { padding: .25rem 0 .65rem; border-top: 1px solid var(--border); }
+.job-card { border-radius: .5rem; }
+.job-card summary { padding-block: .7rem; }
+.job-card summary:hover { color: var(--accent); }
+.job-title { font-family: var(--mono); font-size: 1.04rem; }
+.job-id + span { margin-inline-start: .45em; }
+.job-meta, .model-legend, .token-legend {
+  display: flex; align-items: center; flex-wrap: wrap; gap: .35rem .6rem;
+}
+.job-meta { margin-top: .45rem; color: var(--text); font-size: .85rem; font-weight: 500; }
+.job-total, .job-elapsed { font-family: var(--mono); }
+.job-meta a { margin-inline-start: auto; }
+.badge {
+  display: inline-block; max-width: 100%; border: 1px solid var(--badge-colour, var(--border));
+  border-inline-start-width: .3rem; border-radius: .25rem; padding: .08rem .4rem;
+  background: var(--panel); color: var(--text); font-size: .85rem; font-weight: 650;
+}
+.model-colour.badge { --badge-colour: var(--model-colour); }
+.state-complete { --badge-colour: var(--accent); }
+.state-active { --badge-colour: var(--soft); }
+.state-failed { --badge-colour: var(--hard); }
+.model-legend, .token-legend { padding: 0; list-style: none; }
+.model-legend { margin-bottom: 0; }
+.model-legend li, .token-legend li, .comparison li, .attempts-list li { margin-top: 0; }
+.comparison { margin-bottom: 1.15rem; }
+.comparison ul, .attempts-list { display: grid; gap: .7rem; padding: 0; list-style: none; }
+.comparison-label, .attempt-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .55rem; }
+.comparison-value, .attempt-time { margin-inline-start: auto; font: .875rem var(--mono); }
+.token-track {
+  display: flex; overflow: hidden; height: .85rem; margin: .3rem 0 .5rem;
+  background: var(--track); border: 1px solid var(--border); border-radius: .25rem;
+}
+.token-segment { flex: 0 0 var(--width); }
+.token-segment, .token-key { background: var(--model-colour); }
+.cached_input {
+  background: repeating-linear-gradient(135deg, transparent 0 3px, #ffffff80 3px 5px), var(--model-colour);
+}
+.cache_write {
+  background: repeating-linear-gradient(90deg, transparent 0 2px, #0008 2px 4px), var(--model-colour);
+}
+.output {
+  background: color-mix(in srgb, var(--model-colour) 68%, var(--pattern-light));
+}
+.reasoning {
+  background: radial-gradient(circle, var(--pattern-dark) 1px, transparent 1.5px) 0 0 / 5px 5px,
+              color-mix(in srgb, var(--model-colour) 68%, var(--pattern-light));
+}
+.token-key {
+  display: inline-block; vertical-align: -.08em; width: .85rem; height: .85rem;
+  margin-inline-end: .25rem; border: 1px solid var(--border); border-radius: .15rem;
+}
+.token-legend, .attempt-totals, .chart-note { font-size: .875rem; color: var(--muted); }
+.token-count { font: 650 .875rem var(--mono); color: var(--text); }
+.attempts-list > li { padding: .65rem; border: 1px solid var(--border); border-radius: .35rem; }
 @media (max-width: 52rem) {
   .quota-grid, .workspace-grid { grid-template-columns: minmax(0, 1fr); }
 }
 """
 
 
+def model_style(provider, model):
+    provider_class = f"provider-{provider}" if provider in project.PROVIDERS else "provider-unknown"
+    digest = hashlib.sha256(model.encode()).digest()
+    shade = int.from_bytes(digest[:4], "big") / (2**32 - 1) * 13
+    saturation = 55 + digest[4] / 255 * 25
+    return provider_class, f"--model-shade:{shade:.8f}%;--model-saturation:{saturation:.3f}%"
+
+
+def model_badge(provider, model):
+    provider_class, style = model_style(provider, model)
+    name = html.escape(" / ".join(filter(None, (provider, model))) or "Unassigned")
+    return f'<span class="badge model-colour {provider_class}" style="{style}">{name}</span>'
+
+
+def compact_tokens(count):
+    for unit, suffix in ((10**12, "T"), (10**9, "B"), (10**6, "M"), (10**3, "k")):
+        if count >= unit:
+            return f"{count / unit:.1f}".removesuffix(".0") + suffix
+    return str(count)
+
+
+def elapsed_time(seconds):
+    if seconds is None:
+        return "Elapsed unknown"
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes}m elapsed"
+    if minutes:
+        return f"{minutes}m {seconds}s elapsed"
+    return f"{seconds}s elapsed"
+
+
+def attempt_history(job):
+    history = job.get("attempt_measurements", [])
+    latest_usage = normalized_usage(job.get("usage"))
+    if not history and latest_usage:
+        history = [{"mode": "dispatch", "normalized_usage": latest_usage}]
+    # Older snapshots kept only the latest breakdown and per-attempt reported totals.
+    for index, attempt in enumerate(history, 1):
+        usage = attempt.get("normalized_usage")
+        if usage is None:
+            usage = latest_usage.copy() if index == len(history) else {}
+            reported = attempt.get("reported_tokens")
+            if reported is not None:
+                usage.setdefault("reported_total", reported)
+        provider = label(attempt.get("provider") or job.get("provider"))
+        model = label(attempt.get("model") or job.get("model"))
+        yield attempt, usage, (provider, model)
+
+
+def render_attempt(index, attempt, usage, provider, model):
+    mode = html.escape(attempt["mode"])
+    elapsed = elapsed_time(attempt.get("elapsed_seconds"))
+    provider_class, style = model_style(provider, model)
+    segments = [(key, name, usage[key]) for key, name in TOKEN_SEGMENTS if key in usage]
+    bars, labels = [], []
+    segment_total = sum(count for _, _, count in segments) or 1
+    for key, name, count in segments:
+        bars.append(f'<span class="token-segment {key}" style="--width:{100 * (count / segment_total):.8g}%"></span>')
+        labels.append(f'<li><span class="token-key {key}" aria-hidden="true"></span>'
+                      f'{name} <span class="token-count">{count:,}</span></li>')
+    chart = (f'<div class="token-track" aria-hidden="true">{"".join(bars)}</div>'
+             f'<ul class="token-legend" aria-label="Token breakdown">{"".join(labels)}</ul>') if segments else ""
+    totals = [f'{name} <span class="token-count">{usage[key]:,}</span>' for key, name in (
+        ("total", "Normalized total"), ("reported_total", "Provider-reported total"),
+    ) if key in usage]
+    summary = " · ".join(totals) if usage else "usage unknown"
+    return (f'<li class="model-colour {provider_class}" style="{style}"><div class="attempt-label">'
+            f'<strong>Attempt {index} · {mode}</strong>{model_badge(provider, model)}'
+            f'<span class="attempt-time">{elapsed}</span></div>{chart}'
+            + (f'<p class="attempt-totals">{summary}</p>' if summary else '') + '</li>')
+
+
+def render_comparison(rows):
+    if not rows:
+        return ""
+    maximum = max(sum(counts.values()) for _, counts, _ in rows)
+    bars = []
+    for job_id, counts, used_reported_total in rows:
+        job_id = html.escape(job_id)
+        fills, models = [], []
+        for (provider, model), count in counts.items():
+            provider_class, style = model_style(provider, model)
+            width = 100 * (count / (maximum or 1))
+            fills.append(f'<span class="token-segment model-colour {provider_class}" '
+                         f'style="{style};--width:{width:.8g}%"></span>')
+            badge = model_badge(provider, model)
+            models.append(f'<span>{badge} <span class="token-count">{count:,}</span></span>'
+                          if len(counts) > 1 else badge)
+        amount = f"{sum(counts.values()):,}" if counts else "Total unknown"
+        if used_reported_total:
+            amount += " †"
+        bars.append(f'<li><div class="comparison-label"><a href="#job-{job_id}">{job_id}</a>{"".join(models)}'
+                    f'<span class="comparison-value">{amount}</span></div>'
+                    f'<div class="token-track" aria-hidden="true">{"".join(fills)}</div></li>')
+    fallback_key = (' <span>† Includes provider-reported totals where a breakdown was unavailable.</span>'
+                    if any(used_reported for _, _, used_reported in rows) else '')
+    return ('<section class="comparison" aria-label="Job token comparison"><h3>Total tokens by job</h3>'
+            f'<p class="chart-note">Shared scale from 0 to {maximum:,} tokens. Sums use available attempt totals. '
+            f'Follow-up totals can include earlier turns in the same session.{fallback_key}</p>'
+            f'<ul>{"".join(bars)}</ul></section>')
+
+
 def render(data):
     escape = html.escape
-    def attempt_chart(attempts, key, heading, format_value):
-        maximum = max((attempt[key] for attempt in attempts if attempt[key] is not None), default=0) or 1
-        bars = []
-        for index, attempt in enumerate(attempts, 1):
-            value = attempt[key]
-            name = escape(f"Attempt {index} · {attempt['mode']}")
-            meter = (f'<meter min="0" max="{maximum}" value="{value}" aria-label="{name}"></meter>'
-                     if value is not None else "")
-            caption = format_value(value) if value is not None else "Unknown"
-            bars.append(f"<li>{name} · {caption} {meter}</li>")
-        return f"<h4>{heading}</h4><ul>{''.join(bars)}</ul>"
+    cards, comparison = [], []
+    models_by_provider = {}
 
-    cards = []
     for job in data["jobs"]:
+        job_id = escape(job["id"])
         url = job["pr"]
         pr = f'<a href="{escape(url)}">Pull request</a>' if isinstance(url, str) and GITHUB_PR.fullmatch(url) else ""
-        dependencies = " · requires " + ", ".join(job["depends_on"]) if job["depends_on"] else ""
-        activity = " · " + job["attempt_state"] if job["attempt_state"] else ""
-        provider = escape(" / ".join(str(job[key]) for key in ("provider", "model") if job[key]))
-        tokens = job["usage"]
-        usage = " · ".join(f"{name.replace('_', ' ')} {value}" for name, value in sorted(tokens.items())) if tokens else "Token usage unknown"
-        history = job.get("attempt_measurements", [])
-        charts = ""
-        if history:
-            charts = (
-                attempt_chart(history, "reported_tokens", "Provider-reported tokens", lambda value: f"{value:,}")
-                + "<p>Follow-up totals can include earlier turns in the same session.</p>"
-                + attempt_chart(history, "elapsed_seconds", "Elapsed time", lambda value: f"{value:,.1f} s")
-            )
+        provider, model = (label(job.get(key)) for key in ("provider", "model"))
+        history, durations, counts = [], [], {}
+        has_usage = used_reported_total = False
+        for index, (attempt, usage, pair) in enumerate(attempt_history(job), 1):
+            provider, model = pair
+            models_by_provider.setdefault(provider, set()).add(model)
+            has_usage |= bool(usage)
+            total = usage.get("total", usage.get("reported_total"))
+            if total is not None:
+                used_reported_total |= "total" not in usage
+                counts[pair] = counts.get(pair, 0) + total
+            if attempt.get("elapsed_seconds") is not None:
+                durations.append(attempt["elapsed_seconds"])
+            history.append(render_attempt(index, attempt, usage, *pair))
+        models_by_provider.setdefault(provider, set()).add(model)
+        if has_usage:
+            comparison.append((job["id"], counts, used_reported_total))
+        total = sum(counts.values())
+        reported_note = " · includes provider-reported totals" if used_reported_total else ""
+        tokens = (f'<span class="job-total" title="{total:,} tokens{reported_note}">{compact_tokens(total)} tokens</span>'
+                  if counts else f'<span class="job-total">{"Total unknown" if has_usage else "usage unknown"}</span>')
+        elapsed = elapsed_time(sum(durations) if durations else None)
+        worker = data["workers"].get(job["id"])
+        if worker:
+            started = datetime.fromtimestamp(worker["started_at"], timezone.utc)
+            elapsed = (f'Started <time datetime="{started.isoformat()}">{started:%H:%M UTC}</time>'
+                       + (f" · {elapsed} in earlier attempts" if durations else ""))
+        state = job["state"]
+        state_class = {
+            "merged": "complete", "accepted": "complete", "ready": "complete", "verified": "complete",
+            "claiming": "active", "claimed": "active", "running": "active", "failed": "failed",
+        }.get(state, "neutral")
+        title = f'<span>{escape(job["title"])}</span>' if job["title"] != job["id"] else ""
+        dependencies = (f'<p>Requires {escape(", ".join(job["depends_on"]))}</p>' if job["depends_on"] else "")
+        activity = f'<p>Latest attempt · {escape(job["attempt_state"])}</p>' if job["attempt_state"] else ""
         summary = f'<p>{escape(job["summary"])}</p>' if job["summary"] else ""
-        route = f'<p>{provider}</p>' if provider else ""
+        charts = f'<ul class="attempts-list" aria-label="Attempts">{"".join(history)}</ul>' if history else ""
         cards.append(
-            f'<details id="job-{escape(job["id"])}"><summary>{escape(job["title"])}'
-            f'<small>{escape(job["state"] + activity + dependencies)}</small></summary>'
-            f'<div class="details-body">{summary}{route}<p>{escape(usage)}</p>{pr}{charts}</div></details>'
+            f'<details class="job-card" id="job-{job_id}"><summary>'
+            f'<span class="job-title"><strong class="job-id">{job_id}</strong>{title}</span>'
+            f'<span class="job-meta"><span class="badge state-{state_class}">{escape(state)}</span>'
+            f'{model_badge(provider, model)}{tokens}<span class="job-elapsed">{elapsed}</span>{pr}</span></summary>'
+            f'<div class="details-body">{summary}{activity}{dependencies}{charts}</div></details>'
         )
+    model_legend = {}
+    for provider, models in models_by_provider.items():
+        badges = "".join(f'<li>{model_badge(provider, model)}</li>' for model in sorted(models - {""}))
+        if badges:
+            model_legend[provider] = f'<ul class="model-legend" aria-label="Workspace models">{badges}</ul>'
     def items(values):
         return "<ul>" + "".join(f"<li>{value}</li>" for value in values) + "</ul>" if values else "<p>None</p>"
     workers = items([escape(f"{job} · {item['provider']} · {item['state']}") for job, item in data["workers"].items()])
@@ -495,7 +715,7 @@ def render(data):
 <body>
 <main>
 <h1>{title}</h1>
-{render_quota(data)}
+{render_quota(data, model_legend)}
 <section class="panel progress">
 <h2>Progress</h2>
 <p>{data["complete"]} of {len(data["jobs"])} jobs complete · {percent}%</p>
@@ -505,6 +725,7 @@ def render(data):
 <div class="workspace-grid">
 <section class="panel">
 <h2>Jobs</h2>
+{render_comparison(comparison)}
 {"".join(cards) or "<p>No jobs planned</p>"}
 </section>
 <div class="workspace-sidebar">
