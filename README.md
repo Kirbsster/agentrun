@@ -139,6 +139,16 @@ Optional per-worker `commit_trailer` and `pr_footer` settings provide attributio
 empty Claude `commit_trailer` suppresses its default commit trailer when a profile requires an
 exact Git command.
 
+Antigravity code jobs run with `--dangerously-skip-permissions` and `--sandbox`. This lets the
+headless worker edit, run its own checks, and use Git without waiting for interactive approval.
+The flag approves every tool permission, so `workers.agy.allowed_tools` does not restrict code
+jobs. Use this only for trusted tasks in disposable worktrees. The terminal sandbox remains
+enabled, but it is not a boundary for every Antigravity tool. Antigravity report jobs keep their
+separate read-only permissions. Collection still classifies permission failures from providers
+that enforce them and records denied commands from local event logs when available.
+[Antigravity headless permissions](https://antigravity.google/docs/cli/headless/#permissions-in-headless-mode)
+· [Antigravity CLI permission rules](https://antigravity.google/docs/permissions/?tab=cli)
+
 Test commands are trusted repository-owner input. Configure each as an argument array and use
 a separate `rerun_argv` when you have a command that isolates the failure. Reruns that all pass
 are classified as a known flake only for configured command IDs. A matching failing command
@@ -197,7 +207,9 @@ Supported provider names are `claude`, `agy`, and `codex`.
 - Worktrees are not security sandboxes. Worker CLI profiles and a reduced environment limit
   permissions. Use a dedicated OS user or VM when the repositories or workers are untrusted.
   Claude passed a live linked-worktree test with explicit Edit, Git add, and Git commit rules.
-  Antigravity code permissions still need a live linked-worktree smoke test.
+  Antigravity passed a live linked-worktree code pilot in full-auto permission mode with the
+  terminal sandbox enabled. Full-auto approves every tool permission, so use it only for trusted
+  work in disposable worktrees.
 - Codex's Linux sandbox fails to start on the probed host because of a Bubblewrap restriction.
   Dispatch checks protected startup before launching a worker. `allow_git_metadata` for Codex is an explicit
   human-approved worker setting and grants access to the common Git directory.

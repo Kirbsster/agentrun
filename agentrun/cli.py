@@ -302,7 +302,10 @@ def run(args):
             result = attempts.collect(repo, args.job, reparse=args.reparse)
         else:
             result = getattr(attempts, args.command)(repo, args.job)
-        return result, f"{result['job'] or 'Any attempt'} · {result['state']}"
+        description = f"{result['job'] or 'Any attempt'} · {result['state']}"
+        if args.command == "collect" and result.get("provider_error"):
+            description += f" · {result['provider_error']}"
+        return result, description
     with closing(project.open_state(args.repo)) as db:
         repo = args.repo.resolve()
         if args.command == "retro":

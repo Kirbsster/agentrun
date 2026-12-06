@@ -41,3 +41,24 @@ the exact session's return before collecting, or record a confirmed stop if the 
 Use `feedback import` for comments exported from a recorded private artifact version. Review the
 private inbox and record each resolution after addressing it. See the [Phase 2 workflow
 examples](README.md#phase-2-workflows).
+
+## Design before building
+
+Create a job with `"type": "design"` when the build has open design questions. Route, brief,
+claim, and dispatch it as a report job. Review its options and recommendation, verify it, then
+use `agentrun accept DESIGN-ID` to save the versioned report. Ask the human the questions that
+still need a decision.
+
+For the build job, set `"design_pass": true`, include the design job ID in `depends_on`, and
+store the human's exact wording in the `design_answers` string. Use `agentrun plan edit` if the
+build is already planned, then route it and generate a fresh brief. The brief requires accepted
+design dependencies and includes the answers verbatim. Dispatch also references the accepted
+report through the normal dependency workflow.
+
+For an orchestration strategy interview, add an `orchestration_strategies` array with at least
+two strategy descriptions to a design job. Use the job goal and acceptance checks to give the
+worker a common scenario. Review the report's comparison and proposed pilot before scheduling
+any execution.
+
+Use `followup` for a correction in the same session. It sends the correction and a reminder of
+the original contract. Use `retry` when the worker needs a fresh session and the full brief.

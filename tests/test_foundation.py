@@ -175,6 +175,44 @@ class WorkerContractTests(unittest.TestCase):
         self.assertIn("write_file(/tmp/agentrun-snapshot)", permissions["deny"])
         self.assertIn("command(*)", permissions["deny"])
 
+    def test_antigravity_code_runs_full_auto_with_terminal_sandbox_enabled(self):
+        route = {"provider": "agy", "model": "gemini-4-neon-low", "effort": "low"}
+        worktree = Path("/tmp/agentrun-code")
+        rules = ["command(git add -- pilot.py)", "command(git commit -m pilot-commit)"]
+        command = adapters.command(route, worktree, worktree, "fixture", "code", {"allowed_tools": rules})
+        self.assertIn("--sandbox", command)
+        self.assertIn("--dangerously-skip-permissions", command)
+        self.assertEqual(json.loads(command[command.index("--settings") + 1]), {"permissions": {"allow": rules}})
+        self.assertNotIn("--settings", adapters.command(route, worktree, worktree, "fixture", "code", {}))
+        with self.assertRaises(ValueError):
+            adapters.command(route, worktree, worktree, "fixture", "code", {"allowed_tools": ["unsandboxed(*)"]})
+
+    def test_antigravity_collect_classifies_permission_denials_with_the_command(self):
+        command = "python3 -c \"print('test')\""
+        denied = {"event": "step_update", "step_update": {"state": "ERROR", "tool_name": "run_command",
+                   "tool_info": {"parameters": {"CommandLine": command}, "error": {
+                       "type": "TOOL_ERROR", "message": "permission check failed: user denied permission"}}}}
+        runtime_error = {"event": "step_update", "step_update": {"state": "ERROR", "tool_name": "run_command",
+                          "tool_info": {"parameters": {"CommandLine": "python3 missing.py"}, "error": {
+                              "type": "TOOL_ERROR", "message": "Process exited with status 2"}}}}
+        terminal = {"event": "result", "result": {"status": "SUCCESS", "response": "",
+                    "denied_actions": [{"action": "command", "display_name": "Bash"}],
+                    "conversation_id": "test-session"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            stream = path / "stdout.jsonl"
+            stream.write_text("\n".join(map(json.dumps, (runtime_error, denied, denied, terminal))))
+            result = adapters.collect("agy", path)
+            terminal["result"]["response"] = "COMMITS|PR: abc123\nSTATUS: done\nTESTS: none\nUNSURE: none"
+            stream.write_text("\n".join(map(json.dumps, (denied, terminal))))
+            recovered = adapters.collect("agy", path)
+        self.assertEqual(result["provider_error"], "permission_or_auth")
+        self.assertEqual(result["permission_denials"], ["Bash"])
+        self.assertEqual(result["denied_commands"], [command])
+        self.assertIn("four contract lines", result["reply_error"])
+        self.assertIsNone(recovered["provider_error"])
+        self.assertEqual(recovered["denied_commands"], [command])
+
     def test_ready_waits_for_github_to_report_the_verified_head(self):
         initial = {"state": "OPEN", "headRefOid": "old"}
         propagated = {"state": "OPEN", "headRefOid": "new"}

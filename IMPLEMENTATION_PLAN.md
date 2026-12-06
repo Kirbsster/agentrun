@@ -47,7 +47,6 @@ reported quota successfully and is blocked at protected worker startup on this h
 
 | Check | Dependency | Done when |
 | --- | --- | --- |
-| Antigravity code worker permissions | Approval for a live code pilot and a scoped worker profile | Antigravity code workers can edit and commit within their linked worktrees. The report-only path has passed. |
 | Codex sandbox and worker permissions | A host where the Linux sandbox starts | The linked-worktree smoke test passes with the intended permission profile. |
 | Claude artifact hand-off | Access to the actual manager's Claude session | The artifact is owner-only and a pinned comment stays attached to the same job across an update. |
 
@@ -72,6 +71,12 @@ production-check table above for the remaining Phase 1 live work.
 
 ## Later phases
 
-Phase 3 adds orchestration strategy interviews, design-pass helpers, milestone burndown, cost
-charts, and context optimization. The [revised phase list](CODEX_BRIEF_REVISED.md#phases) defines
-the detailed scope.
+Phase 3 includes milestone burndown, per-attempt token and elapsed-time charts, design passes,
+and report-based orchestration strategy interviews. Burndown uses current milestone scope and
+groups known completion dates by UTC day. Token charts show provider totals separately because
+resumed sessions can report cumulative usage. Subscription charges are unavailable.
+
+Follow-ups resume the exact saved session with a shorter brief that contains the manager's
+correction and a contract reminder. Fresh retries still receive the full brief. Strategy
+interviews compare designs and propose pilots for manager review. Live comparisons and
+measurement of the context savings remain open.
