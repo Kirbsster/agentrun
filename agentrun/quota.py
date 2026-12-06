@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shlex
 import sqlite3
 import time
 from contextlib import closing
@@ -17,6 +18,15 @@ def account_label(value):
     if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", value):
         raise ValueError("Account label must use letters, digits, underscores or hyphens")
     return value
+
+
+def claude_settings_json(account, executable):
+    """Build the session settings for an installed Agent Runner executable."""
+    account = account_label(account)
+    command = shlex.join([
+        os.path.abspath(executable), "quota", "--account", account, "--capture-claude-statusline",
+    ])
+    return json.dumps({"statusLine": {"type": "command", "command": command}}, indent=2)
 
 
 def quota_db():
