@@ -244,7 +244,7 @@ def render(data):
                 history.append(f"{undated} completions have no recorded date")
             title = f"<details><summary>{title}</summary>{items(history)}</details>"
         milestone_rows.append(title)
-    milestone = items(milestone_rows)
+    milestone = items(milestone_rows) if milestone_rows else ""
     quotas = []
     for provider, windows in data["quota"].items():
         for window in windows:
@@ -338,7 +338,6 @@ def serve(repo, port):
     ):
         raise ValueError("workspace.allowed_hosts must be a list of nonempty hostnames")
     allowed_hosts = {"127.0.0.1", "localhost", *extra_hosts}
-    path = directory(repo) / "index.html"
     build(repo)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -349,8 +348,11 @@ def serve(repo, port):
             if host not in allowed_hosts:
                 self.send_error(403)
                 return
-            snapshot_file = path.with_name("state.json")
-            body = render(json.loads(snapshot_file.read_text(encoding="utf-8"))).encode()
+            try:
+                body = render(state(repo, read_settings(repo))).encode()
+            except Exception:
+                self.send_error(500)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
