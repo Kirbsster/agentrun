@@ -15,6 +15,12 @@ from pathlib import Path
 from . import attempts, feedback, policy, project, provider_quota, quota, records
 
 
+GITHUB_PR = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+")
+QUOTA_THRESHOLDS = (
+    "soft_used_percentage", "hard_used_percentage", "claude_manager_reserve_percentage",
+)
+
+
 def directory(repo):
     path = Path(repo) / ".agentrun/workspace"
     path.mkdir(mode=0o700, exist_ok=True)
@@ -108,7 +114,7 @@ def state(repo, config):
             selection = job["route"] or {}
             review = job.get("claim") or {}
             pr = (review.get("pr") or {}).get("url")
-            pr = pr if isinstance(pr, str) and re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+", pr) else None
+            pr = pr if isinstance(pr, str) and GITHUB_PR.fullmatch(pr) else None
             milestone = job["spec"]["milestone"]
             if milestone in milestones:
                 count = milestone_counts.setdefault(milestone, {"title": label(milestones[milestone]),
@@ -147,6 +153,7 @@ def state(repo, config):
                     issues.append({"id": f"issue-{key}-flake", "job": key,
                                    "state": "known flake observed", "attempt_state": None})
 
+    shared_policy = policy.shared()
     quota_rows = {}
     workers_config = policy.settings(repo).get("workers")
     if isinstance(workers_config, dict):
@@ -154,10 +161,12 @@ def state(repo, config):
             if provider not in project.PROVIDERS or not isinstance(entry, dict):
                 continue
             account = entry.get("account", "default")
-            max_age = policy.count(policy.shared(), "quota_max_age_seconds")
+            max_age = policy.count(shared_policy, "quota_max_age_seconds")
             report = quota.status(account, max_age) if provider == "claude" else provider_quota.status(provider, account, max_age)
             quota_rows[provider] = [
-                {key: window[key] for key in ("window", "pool", "status", "used_percentage", "resets_at") if key in window}
+                {key: window[key] for key in (
+                    "window", "pool", "status", "used_percentage", "resets_at", "window_minutes",
+                ) if key in window}
                 for window in report["windows"]
             ]
 
@@ -177,6 +186,7 @@ def state(repo, config):
     return {
         "title": label(config.get("title"), "Agent Runner"), "jobs": jobs, "workers": active,
         "issues": issues, "quota": quota_rows, "designs": output_designs,
+        "quota_thresholds": {key: policy.percentage(shared_policy, key) for key in QUOTA_THRESHOLDS},
         "milestones": list(milestone_counts.values()),
         "complete": sum(job["state"] in ("merged", "accepted") for job in jobs),
         "metrics": records.workspace_summary(repo),
@@ -190,6 +200,226 @@ def snapshot(repo):
         data = state(repo, read_settings(repo))
         atomic(path / "state.json", project.json_text(data) + "\n")
     return data
+
+
+def quota_window(provider, windows, index):
+    if provider == "claude":
+        return next((row for row in windows if row.get("window") == quota.WINDOWS[index]), {})
+    if provider == "agy":
+        pool = ("gemini-5h", "gemini-weekly")[index]
+        return next((row for row in windows if row.get("pool") == pool), {})
+
+    minutes = (300, 10080)[index]
+    name = ("primary", "secondary")[index]
+    exact = [row for row in windows if row.get("window_minutes") == minutes]
+    fallback = [row for row in windows if row.get("window") == name
+                and row.get("window_minutes") not in (300, 10080)]
+    return min(exact or fallback, key=lambda row: row.get("pool") not in ("codex", "default"), default={})
+
+
+def quota_reading(row):
+    status = row.get("status", "unknown")
+    used = row.get("used_percentage")
+    if status not in ("observed", "stale", "expired", "disabled", "unknown"):
+        status = "unknown"
+    if status in ("disabled", "unknown") or not provider_quota.valid_percentage(used):
+        used = None
+        if status == "observed":
+            status = "unknown"
+    reset = "Reset unknown"
+    stamp = row.get("resets_at")
+    if type(stamp) is int and stamp > 0:
+        try:
+            instant = datetime.fromtimestamp(stamp, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            pass
+        else:
+            reset = f'Resets <time datetime="{instant.isoformat()}">{instant:%Y-%m-%d %H:%M UTC}</time>'
+    return status, used, reset
+
+
+def quota_bar(name, row, soft, hard, reserve):
+    status, used, reset = quota_reading(row)
+    level = fill = caption = ""
+    amount = "—% used"
+    if used is not None:
+        amount = f"{used:g}% used"
+        if used >= hard:
+            level, caption = "hard", "Hard limit"
+        elif used >= soft:
+            level, caption = "soft", "Soft limit"
+        else:
+            level, caption = "below-soft", "Below soft limit"
+        if reserve is not None and used >= reserve:
+            caption += " · Manager reserve reached"
+        fill = f'<span class="quota-fill" style="width:{used:g}%"></span>'
+        caption = f'<span class="quota-level">{caption}</span>'
+
+    markers = [("soft", soft), ("hard", hard)]
+    if reserve is not None:
+        markers.append(("reserve", reserve))
+    ticks = "".join(f'<span class="quota-marker marker-{kind}" style="--position:{value:g}%"></span>'
+                    for kind, value in markers)
+    return (
+        f'<div class="quota-window"><h3>{name}</h3>'
+        f'<div class="quota-track {status}{f" {level}" if level else ""}" aria-hidden="true">{fill}{ticks}</div>'
+        f'<div class="quota-values"><strong>{amount}</strong>{caption}</div>'
+        f'<div class="quota-meta"><span class="quota-status {status}">{status.title()}</span> {reset}</div>'
+        '</div>'
+    )
+
+
+def render_quota(data):
+    thresholds = policy.DEFAULT_SHARED | data.get("quota_thresholds", {})
+    soft, hard, manager = (policy.percentage(thresholds, key) for key in QUOTA_THRESHOLDS)
+    panels = []
+    for provider, name in (("codex", "Codex"), ("claude", "Claude"), ("agy", "Antigravity")):
+        windows = data["quota"].get(provider, [])
+        short, weekly = (quota_window(provider, windows, index) for index in range(2))
+        reserve = 100 - manager if provider == "claude" else None
+        bars = quota_bar("5-hour", short, soft, hard, reserve) + quota_bar("Weekly", weekly, soft, hard, reserve)
+        extra = []
+        if provider in ("codex", "agy"):
+            for row in windows:
+                if row is short or row is weekly:
+                    continue
+                pool = row.get("pool") or ""
+                window = row.get("window") or ""
+                name_parts = (pool, window) if provider == "codex" else (pool or window,)
+                label = html.escape(" · ".join(filter(None, name_parts)))
+                status, used, reset = quota_reading(row)
+                amount = f"{used:g}% used · " if used is not None else ""
+                extra.append(f'<li><strong>{label}</strong> · {amount}{status.title()} · {reset}</li>')
+        pools = f'<ul class="quota-extra" aria-label="Other quota pools">{"".join(extra)}</ul>' if extra else ""
+        reserve_key = (f'<span class="key key-reserve">Manager reserve {reserve:g}%</span>'
+                       if reserve is not None else "")
+        panels.append(
+            f'<article class="panel quota-panel" id="quota-{provider}"><h2>{name}</h2>{bars}'
+            f'<div class="quota-key"><span class="key key-soft">Soft {soft:g}%</span>'
+            f'<span class="key key-hard">Hard {hard:g}%</span>{reserve_key}</div>{pools}</article>'
+        )
+    return '<section aria-label="Quota"><div class="quota-grid">' + "".join(panels) + '</div></section>'
+
+
+WORKSPACE_STYLE = """
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, sans-serif;
+  --page: #edf3f1;
+  --panel: #fff;
+  --surface: #f2f6f5;
+  --text: #152923;
+  --muted: #425b53;
+  --border: #a5b8b0;
+  --track: #e0e9e5;
+  --accent: #086954;
+  --soft: #9b5b09;
+  --hard: #ac3345;
+  --tick-halo: #fff;
+  --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #101917;
+    --panel: #192622;
+    --surface: #202f2a;
+    --text: #e6f3ef;
+    --muted: #b3c9c0;
+    --border: #516b61;
+    --track: #344b42;
+    --accent: #59d9b2;
+    --soft: #f1b964;
+    --hard: #ff8e9d;
+    --tick-halo: #15211d;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); line-height: 1.5; }
+main { max-width: 76rem; margin: auto; padding: clamp(1rem, 3vw, 2.5rem); overflow-wrap: anywhere; }
+h1, h2 { font-family: var(--mono); letter-spacing: -.035em; line-height: 1.2; }
+h1 { font-size: clamp(2rem, 5vw, 3.25rem); margin: 0 0 1.25rem; }
+h2 { font-size: 1.25rem; margin: 0 0 .85rem; }
+h3 { font-size: 1rem; margin: 0 0 .45rem; }
+p { margin: .5rem 0; }
+ul { padding-inline-start: 1.3rem; margin: .5rem 0; }
+li + li { margin-top: .35rem; }
+a { color: var(--accent); }
+:focus-visible, :target { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.quota-grid, .workspace-grid, .workspace-sidebar { display: grid; gap: 1rem; }
+.quota-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.workspace-grid { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: start; }
+.panel { background: var(--panel); border: 1px solid var(--border); border-radius: .65rem; padding: 1rem; }
+.quota-panel { border-top: 3px solid var(--accent); }
+.quota-window + .quota-window { margin-top: 1rem; }
+.quota-track {
+  --fill: var(--accent);
+  position: relative;
+  height: .85rem;
+  margin: 0 1px .5rem;
+  background: var(--track);
+  border: 1px solid var(--border);
+  border-radius: .2rem;
+}
+.quota-fill { display: block; height: 100%; background: var(--fill); border-radius: .12rem; }
+.quota-track.soft { --fill: var(--soft); }
+.quota-track.hard { --fill: var(--hard); }
+.quota-track.stale .quota-fill, .quota-track.expired .quota-fill {
+  background: repeating-linear-gradient(135deg, var(--fill) 0 2px, var(--track) 2px 6px);
+}
+.quota-track.expired { border-style: dashed; }
+.quota-track.disabled, .quota-track.unknown { background: none; }
+.quota-track.disabled { border-style: dashed; }
+.quota-track.unknown { border-style: dotted; }
+.quota-marker {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  left: clamp(1px, var(--position), calc(100% - 1px));
+  transform: translateX(-50%);
+}
+.marker-soft, .marker-hard { filter: drop-shadow(1px 0 var(--tick-halo)); }
+.marker-soft { border-left: 2px dashed var(--text); z-index: 1; }
+.marker-hard { border-left: 2px solid var(--text); }
+.marker-hard { top: 2px; }
+.marker-reserve {
+  top: auto;
+  bottom: -4px;
+  border: 4px solid transparent;
+  border-top: 0;
+  border-bottom-color: var(--text);
+  filter: drop-shadow(0 -1px var(--tick-halo));
+}
+.quota-meta, .quota-values, .quota-key { display: flex; flex-wrap: wrap; align-items: baseline; gap: .25rem .55rem; }
+.quota-meta, .quota-key, .quota-level, .quota-extra { font-size: .875rem; color: var(--muted); }
+.quota-values strong { font-family: var(--mono); font-size: 1.1rem; }
+.quota-status { color: var(--text); font-weight: 650; }
+.quota-status.observed { color: var(--accent); }
+.quota-status:not(.observed) { border-bottom: 1px dashed currentColor; }
+.quota-key, .quota-extra { border-top: 1px solid var(--border); margin: .85rem 0 0; padding: .6rem 0 0; }
+.quota-extra { list-style: none; }
+.key::before { content: ""; display: inline-block; height: .7rem; margin-right: .3rem; }
+.key-soft::before { border-left: 2px dashed currentColor; }
+.key-hard::before { border-left: 2px solid currentColor; }
+.key-reserve::before {
+  height: 0;
+  border: 4px solid transparent;
+  border-top: 0;
+  border-bottom-color: currentColor;
+}
+
+.progress, .designs { margin: 1rem 0; }
+.progress h3 { margin-top: 1rem; }
+progress, meter { accent-color: var(--accent); max-width: 100%; }
+progress { display: block; width: 100%; height: .8rem; }
+details { margin: .6rem 0; padding: 0 .75rem; border: 1px solid var(--border); border-radius: .35rem; background: var(--surface); }
+summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 650; }
+small { display: block; font-size: .875rem; font-weight: normal; color: var(--muted); }
+.details-body { padding: .25rem 0 .65rem; border-top: 1px solid var(--border); }
+@media (max-width: 52rem) {
+  .quota-grid, .workspace-grid { grid-template-columns: minmax(0, 1fr); }
+}
+"""
 
 
 def render(data):
@@ -208,7 +438,8 @@ def render(data):
 
     cards = []
     for job in data["jobs"]:
-        pr = f'<a href="{escape(job["pr"])}">Pull request</a>' if job["pr"] else ""
+        url = job["pr"]
+        pr = f'<a href="{escape(url)}">Pull request</a>' if isinstance(url, str) and GITHUB_PR.fullmatch(url) else ""
         dependencies = " · requires " + ", ".join(job["depends_on"]) if job["depends_on"] else ""
         activity = " · " + job["attempt_state"] if job["attempt_state"] else ""
         provider = escape(" / ".join(str(job[key]) for key in ("provider", "model") if job[key]))
@@ -222,10 +453,12 @@ def render(data):
                 + "<p>Follow-up totals can include earlier turns in the same session.</p>"
                 + attempt_chart(history, "elapsed_seconds", "Elapsed time", lambda value: f"{value:,.1f} s")
             )
+        summary = f'<p>{escape(job["summary"])}</p>' if job["summary"] else ""
+        route = f'<p>{provider}</p>' if provider else ""
         cards.append(
             f'<details id="job-{escape(job["id"])}"><summary>{escape(job["title"])}'
             f'<small>{escape(job["state"] + activity + dependencies)}</small></summary>'
-            f'<p>{escape(job["summary"])}</p><p>{provider}</p><p>{escape(usage)}</p>{pr}{charts}</details>'
+            f'<div class="details-body">{summary}{route}<p>{escape(usage)}</p>{pr}{charts}</div></details>'
         )
     def items(values):
         return "<ul>" + "".join(f"<li>{value}</li>" for value in values) + "</ul>" if values else "<p>None</p>"
@@ -244,17 +477,7 @@ def render(data):
                 history.append(f"{undated} completions have no recorded date")
             title = f"<details><summary>{title}</summary>{items(history)}</details>"
         milestone_rows.append(title)
-    milestone = items(milestone_rows) if milestone_rows else ""
-    quotas = []
-    for provider, windows in data["quota"].items():
-        for window in windows:
-            amount = f"{window['used_percentage']:g}% used" if "used_percentage" in window else ""
-            reset = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(window["resets_at"])) if window.get("resets_at") else ""
-            quotas.append(escape(" · ".join(part for part in (
-                provider, window.get("pool"), window["window"], window["status"], amount, reset,
-            ) if part)))
-        if not windows:
-            quotas.append(escape(f"{provider} · unknown"))
+    milestone = f"<h3>Milestones</h3>{items(milestone_rows)}" if milestone_rows else ""
     designs = "".join(f'<details id="{escape(design["id"])}"><summary>{escape(design["title"])}</summary>'
                       f'<p>{escape(design["summary"])}</p></details>' for design in data["designs"])
     title = escape(data["title"])
@@ -262,34 +485,44 @@ def render(data):
     percent = round(100 * data["complete"] / len(data["jobs"])) if data["jobs"] else 0
     return f"""<!doctype html>
 <html lang="en">
+<head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>{title}</title>
-<style>
-:root {{color-scheme: light dark; font-family: system-ui,sans-serif}}
-body {{margin:0; line-height:1.5}}
-main {{max-width:44rem; margin:auto; padding:1.25rem}}
-details {{border:1px solid GrayText; padding:0 .75rem; margin:.65rem 0; border-radius:.5rem}}
-summary {{min-height:2.75rem; padding:.45rem 0; cursor:pointer}}
-small {{display:block; color:GrayText}}
-a {{display:inline-block; padding:.6rem .1rem}}
-</style>
+<style>{WORKSPACE_STYLE}</style>
+</head>
+<body>
 <main>
 <h1>{title}</h1>
+{render_quota(data)}
+<section class="panel progress">
+<h2>Progress</h2>
 <p>{data["complete"]} of {len(data["jobs"])} jobs complete · {percent}%</p>
+<progress max="100" value="{percent}" aria-label="Jobs complete"></progress>
 {milestone}
+</section>
+<div class="workspace-grid">
+<section class="panel">
 <h2>Jobs</h2>
 {"".join(cards) or "<p>No jobs planned</p>"}
-<h2>Active workers</h2>{workers}
-<h2>Issues</h2>{issues or "<p>None</p>"}
+</section>
+<div class="workspace-sidebar">
+<section class="panel"><h2>Active workers</h2>{workers}</section>
+<section class="panel"><h2>Issues</h2>{issues or "<p>None</p>"}
 <p>{data.get("feedback_open", 0)} artifact comments to review</p>
-<h2>Quota</h2>{items(quotas)}
+</section>
+<section class="panel">
 <h2>Metrics</h2>
 <p>{metrics["verified_on_first_check"]} of {metrics["jobs_checked"]} jobs passed their first verification.</p>
-<p>{metrics["attempts_with_reported_usage"]} attempts reported usage · {metrics["lessons"]} lessons · Manager usage unknown</p>
-{("<h2>Designs</h2>" + designs) if designs else ""}
+<p>{metrics["attempts_with_reported_usage"]} attempts reported usage · {metrics["lessons"]} lessons</p>
+<p>Manager usage unknown</p>
+</section>
+</div>
+</div>
+{('<section class="panel designs"><h2>Designs</h2>' + designs + '</section>') if designs else ""}
 </main>
+</body>
 </html>
 """
 
