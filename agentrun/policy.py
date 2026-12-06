@@ -42,6 +42,56 @@ def shared():
     return read(quota.quota_db().parent / "policy.json", DEFAULT_SHARED)
 
 
+def project_defaults():
+    """Validate user-level project defaults and return only seedable settings."""
+    from . import project, routing
+
+    defaults = shared().get("project_defaults", {})
+    if not isinstance(defaults, dict):
+        raise ValueError("project_defaults must be an object")
+    for key in ("workspace", "workers", "routing"):
+        if not isinstance(defaults.get(key, {}), dict):
+            raise ValueError(f"project_defaults.{key} must be an object")
+
+    workspace = defaults.get("workspace", {})
+    hosts = workspace.get("allowed_hosts", [])
+    if not isinstance(hosts, list) or any(not isinstance(host, str) or not host.strip() for host in hosts):
+        raise ValueError("project_defaults.workspace.allowed_hosts must be a list of nonempty hostnames")
+    ports = workspace.get("port_range", [8765, 8799])
+    if (not isinstance(ports, list) or len(ports) != 2
+            or any(type(port) is not int for port in ports) or not 1 <= ports[0] <= ports[1] <= 65535):
+        raise ValueError("project_defaults.workspace.port_range must be an ascending pair of valid ports")
+
+    workers = defaults.get("workers", {})
+    for provider, profile in workers.items():
+        path = f"project_defaults.workers.{provider}"
+        if provider not in project.PROVIDERS:
+            raise ValueError(f"{path} is an unknown worker provider")
+        if not isinstance(profile, dict):
+            raise ValueError(f"{path} must be an object")
+        if "account" in profile:
+            try:
+                quota.account_label(profile["account"])
+            except ValueError as exc:
+                raise ValueError(f"{path}.account: {exc}") from exc
+        if "subscription_only" in profile and type(profile["subscription_only"]) is not bool:
+            raise ValueError(f"{path}.subscription_only must be a boolean")
+
+    try:
+        routing.ladders(defaults)
+    except ValueError as exc:
+        raise ValueError(f"project_defaults.{exc}") from exc
+
+    seed = {}
+    if "allowed_hosts" in workspace:
+        seed["workspace"] = {"allowed_hosts": hosts}
+    if "workers" in defaults:
+        seed["workers"] = workers
+    if "ladders" in defaults.get("routing", {}):
+        seed["routing"] = {"ladders": defaults["routing"]["ladders"]}
+    return seed
+
+
 def count(config, key):
     value = config.get(key)
     if type(value) is not int or value <= 0:
