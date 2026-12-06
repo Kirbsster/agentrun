@@ -78,6 +78,14 @@ def normalized_usage(value):
     return {key: count for key, count in counts.items() if count is not None}
 
 
+def short_description(value):
+    description = label(" ".join(value.split()), limit=321)
+    if len(description) <= 320:
+        return description
+    boundary = description.rfind(" ", 0, 320)
+    return (description[:boundary] if boundary != -1 else "") + "…"
+
+
 def state(repo, config):
     public = config.get("public_jobs", {})
     public = public if isinstance(public, dict) else {}
@@ -119,8 +127,20 @@ def state(repo, config):
     with closing(attempts.connect()) as shared:
         for job in status["jobs"]:
             key = job["id"]
-            approved = public.get(key, {})
-            approved = approved if isinstance(approved, dict) else {}
+            spec = job["spec"]
+            approved = public.get(key)
+            title, summary = key, ""
+            if isinstance(approved, dict):
+                title = label(approved.get("title"), key)
+                summary = label(approved.get("summary"))
+            elif config.get("show_job_specs") is True:
+                title = label(spec.get("title"), key)
+                summary = spec.get("summary")
+                if not isinstance(summary, str) or not label(summary).strip():
+                    summary = spec["goal"]
+                summary = short_description(summary)
+            attempt_status = latest.get(key, {})
+            checks = verification.get(key)
             rows = list(shared.execute(
                 "SELECT created, finished, result, profile, provider, route FROM attempts WHERE repo = ? AND job = ? "
                 "ORDER BY created, id", (str(repo), key),
@@ -143,7 +163,7 @@ def state(repo, config):
             review = job.get("claim") or {}
             pr = (review.get("pr") or {}).get("url")
             pr = pr if isinstance(pr, str) and GITHUB_PR.fullmatch(pr) else None
-            milestone = job["spec"]["milestone"]
+            milestone = spec["milestone"]
             if milestone in milestones:
                 count = milestone_counts.setdefault(milestone, {"title": label(milestones[milestone]),
                                                                "total": 0, "complete": 0})
@@ -154,25 +174,25 @@ def state(repo, config):
                     day = completion_dates[key]
                     dates[day] = dates.get(day, 0) + 1
             jobs.append({
-                "id": key, "title": label(approved.get("title"), key),
-                "summary": label(approved.get("summary")),
+                "id": key, "title": title, "summary": summary,
                 "state": job["state"], "pr": pr, "provider": selection.get("provider"),
-                "model": selection.get("model"), "depends_on": job["spec"]["depends_on"],
-                "usage": result.get("usage"), "attempt_state": (latest.get(key) or {}).get("state"),
+                "model": selection.get("model"), "depends_on": spec["depends_on"],
+                "usage": result.get("usage"), "attempt_state": attempt_status.get("state"),
+                "needs_external_confirmation": bool(attempt_status.get("needs_external_confirmation")),
+                "verification_failed": bool(checks and checks["status"] == "fail"),
                 "attempt_measurements": measurements,
             })
-            if job["state"] in ("failed", "claiming") or (latest.get(key) or {}).get("state") in (
+            if job["state"] in ("failed", "claiming") or attempt_status.get("state") in (
                 "cancelled", "timed_out", "interrupted", "launch_failed",
             ):
                 issues.append({"id": f"issue-{key}", "job": key, "state": job["state"],
-                               "attempt_state": (latest.get(key) or {}).get("state")})
+                               "attempt_state": attempt_status.get("state")})
             if job["state"] == "ready":
                 issues.append({"id": f"issue-{key}-merge", "job": key, "state": "awaiting human merge",
                                "attempt_state": None})
-            if (latest.get(key) or {}).get("needs_external_confirmation"):
+            if attempt_status.get("needs_external_confirmation"):
                 issues.append({"id": f"issue-{key}-handoff", "job": key,
                                "state": "external Claude session needs confirmation", "attempt_state": None})
-            checks = verification.get(key)
             if checks and job["state"] not in ("merged", "accepted"):
                 if checks["status"] != "pass":
                     issues.append({"id": f"issue-{key}-verification", "job": key,
@@ -470,15 +490,20 @@ summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 
 .job-meta { margin-top: .45rem; color: var(--text); font-size: .85rem; font-weight: 500; }
 .job-total, .job-elapsed { font-family: var(--mono); }
 .job-meta a { margin-inline-start: auto; }
+.job-description { max-inline-size: 80ch; }
+.attention { margin-top: 1rem; border-inline-start: .3rem solid var(--soft); }
+.attention ul { margin-bottom: 0; }
 .badge {
   display: inline-block; max-width: 100%; border: 1px solid var(--badge-colour, var(--border));
   border-inline-start-width: .3rem; border-radius: .25rem; padding: .08rem .4rem;
   background: var(--panel); color: var(--text); font-size: .85rem; font-weight: 650;
 }
 .model-colour.badge { --badge-colour: var(--model-colour); }
-.state-complete { --badge-colour: var(--accent); }
-.state-active { --badge-colour: var(--soft); }
-.state-failed { --badge-colour: var(--hard); }
+.job-status { font-size: .95rem; }
+.status-waiting { --badge-colour: var(--soft); }
+.status-manager { --badge-colour: var(--hard); }
+.status-working { --badge-colour: var(--model-colour); }
+.status-done { --badge-colour: var(--accent); }
 .model-legend, .token-legend { padding: 0; list-style: none; }
 .model-legend { margin-bottom: 0; }
 .model-legend li, .token-legend li, .comparison li, .attempts-list li { margin-top: 0; }
@@ -622,15 +647,42 @@ def render_comparison(rows):
             f'<ul>{"".join(bars)}</ul></section>')
 
 
+def job_status(job, pr_number, working_elapsed):
+    state = job["state"]
+    if state in ("merged", "accepted"):
+        return "done", "✓", "Done", "PR merged" if state == "merged" else "Report accepted"
+    if job.get("needs_external_confirmation"):
+        return "waiting", "!", "Waiting for you", "Confirm the external session"
+    if state == "ready":
+        step = f"Merge PR #{pr_number}" if pr_number else "Merge the pull request"
+        return "waiting", "!", "Waiting for you", step
+    if state == "briefed":
+        return "waiting", "!", "Waiting for you", "Approve dispatch"
+    if state == "claiming" or job.get("attempt_state") in attempts.ACTIVE:
+        return "working", "▶", "Working", working_elapsed
+    if state == "failed" or job.get("verification_failed"):
+        return "manager", "◆", "Manager action", "Review failure"
+    if state in ("returned", "running"):
+        return "manager", "◆", "Manager action", "Collect and verify"
+    if state == "verified":
+        return "manager", "◆", "Manager action", "Mark ready"
+    if state == "claimed":
+        return "manager", "◆", "Manager action", "Dispatch the job"
+    return "planned", "○", "Planned", "Prepare the brief"
+
+
 def render(data):
     escape = html.escape
-    cards, comparison = [], []
+    cards, comparison, waiting = [], [], []
     models_by_provider = {}
+    now = time.time()
 
     for job in data["jobs"]:
         job_id = escape(job["id"])
         url = job["pr"]
-        pr = f'<a href="{escape(url)}">Pull request</a>' if isinstance(url, str) and GITHUB_PR.fullmatch(url) else ""
+        safe_pr = isinstance(url, str) and GITHUB_PR.fullmatch(url)
+        pr = f'<a href="{escape(url)}">Pull request</a>' if safe_pr else ""
+        pr_number = url.rsplit("/", 1)[-1] if safe_pr else None
         provider, model = (label(job.get(key)) for key in ("provider", "model"))
         history, durations, counts = [], [], {}
         has_usage = used_reported_total = False
@@ -654,25 +706,29 @@ def render(data):
                   if counts else f'<span class="job-total">{"Total unknown" if has_usage else "usage unknown"}</span>')
         elapsed = elapsed_time(sum(durations) if durations else None)
         worker = data["workers"].get(job["id"])
+        working_elapsed = elapsed_time(max(0, now - worker["started_at"]) if worker else None)
         if worker:
             started = datetime.fromtimestamp(worker["started_at"], timezone.utc)
             elapsed = (f'Started <time datetime="{started.isoformat()}">{started:%H:%M UTC}</time>'
                        + (f" · {elapsed} in earlier attempts" if durations else ""))
-        state = job["state"]
-        state_class = {
-            "merged": "complete", "accepted": "complete", "ready": "complete", "verified": "complete",
-            "claiming": "active", "claimed": "active", "running": "active", "failed": "failed",
-        }.get(state, "neutral")
+        group, marker, status, step = job_status(job, pr_number, working_elapsed)
+        if group == "waiting":
+            waiting.append(f'<a href="#job-{job_id}">{escape(job["title"])}</a> · {step}' + (f' · {pr}' if pr else ""))
+        provider_class, style = model_style(provider, model)
+        elapsed_meta = (f'<span class="job-elapsed">{elapsed}</span>'
+                        if worker or durations or group != "working" else "")
         title = f'<span>{escape(job["title"])}</span>' if job["title"] != job["id"] else ""
         dependencies = (f'<p>Requires {escape(", ".join(job["depends_on"]))}</p>' if job["depends_on"] else "")
         activity = f'<p>Latest attempt · {escape(job["attempt_state"])}</p>' if job["attempt_state"] else ""
-        summary = f'<p>{escape(job["summary"])}</p>' if job["summary"] else ""
+        summary = f'<p class="job-description">{escape(job["summary"])}</p>' if job["summary"] else ""
         charts = f'<ul class="attempts-list" aria-label="Attempts">{"".join(history)}</ul>' if history else ""
         cards.append(
             f'<details class="job-card" id="job-{job_id}"><summary>'
             f'<span class="job-title"><strong class="job-id">{job_id}</strong>{title}</span>'
-            f'<span class="job-meta"><span class="badge state-{state_class}">{escape(state)}</span>'
-            f'{model_badge(provider, model)}{tokens}<span class="job-elapsed">{elapsed}</span>{pr}</span></summary>'
+            f'<span class="job-meta"><span class="badge job-status status-{group} model-colour {provider_class}" '
+            f'style="{style}"><span aria-hidden="true">{marker}</span> {status}</span>'
+            f'<strong>{step}</strong></span><span class="job-meta">'
+            f'{model_badge(provider, model)}{tokens}{elapsed_meta}{pr}</span></summary>'
             f'<div class="details-body">{summary}{activity}{dependencies}{charts}</div></details>'
         )
     model_legend = {}
@@ -716,6 +772,10 @@ def render(data):
 <main>
 <h1>{title}</h1>
 {render_quota(data, model_legend)}
+<section class="panel attention" aria-labelledby="attention-heading">
+<h2 id="attention-heading">Needs your attention</h2>
+{items(waiting) if waiting else "<p>Nothing needs you</p>"}
+</section>
 <section class="panel progress">
 <h2>Progress</h2>
 <p>{data["complete"]} of {len(data["jobs"])} jobs complete · {percent}%</p>
