@@ -52,14 +52,17 @@ def parse_args(argv):
     brief.add_argument("job")
     brief.add_argument("--show", action="store_true")
     project_command("claim").add_argument("job")
-    for name in ("dispatch", "followup", "retry"):
+    for name in ("dispatch", "followup", "retry", "escalate"):
         execution = project_command(name)
         execution.add_argument("job")
         execution.add_argument("--override-quota", metavar="REASON")
         if name == "followup":
             execution.add_argument("message")
-        if name == "retry":
+        if name in ("retry", "escalate"):
             execution.add_argument("--reason", required=True)
+        if name == "escalate":
+            execution.add_argument("--model")
+            execution.add_argument("--effort")
     collect = project_command("collect")
     collect.add_argument("job")
     collect.add_argument("--reparse", action="store_true", help="Reparse a saved reply after a parsing failure")
@@ -265,7 +268,7 @@ def run(args):
                  "dashboard", "--repo", str(repo), "--watch"]
         claim.invoke(["tmux", "split-window", "-h", "-t", args.name, "-c", str(repo), shlex.join(panel)], repo)
         return {"session": args.name}, f"Attach using tmux attach -t {shlex.quote(args.name)}"
-    execution = {"dispatch", "followup", "retry", "collect", "cancel", "workers", "recover", "wait", "logs"}
+    execution = {"dispatch", "followup", "retry", "escalate", "collect", "cancel", "workers", "recover", "wait", "logs"}
     if args.command in execution:
         repo = args.repo.resolve()
         with closing(project.open_state(repo)):
@@ -299,9 +302,11 @@ def run(args):
                 return None, None
             tail = attempts.log_tail(repo, args.job, args.lines, args.stream)
             return tail, "\n".join(tail)
-        elif args.command in ("dispatch", "followup", "retry"):
-            note = args.message if args.command == "followup" else args.reason if args.command == "retry" else None
-            result = attempts.dispatch(repo, args.job, args.override_quota, mode=args.command, note=note)
+        elif args.command in ("dispatch", "followup", "retry", "escalate"):
+            note = (args.message if args.command == "followup"
+                    else args.reason if args.command in ("retry", "escalate") else None)
+            extra = {"model": args.model, "effort": args.effort} if args.command == "escalate" else {}
+            result = attempts.dispatch(repo, args.job, args.override_quota, mode=args.command, note=note, **extra)
         elif args.command == "collect":
             result = attempts.collect(repo, args.job, reparse=args.reparse)
         else:
@@ -400,7 +405,7 @@ def run(args):
 
 def update_outputs(args, result):
     command = args.command
-    changes = {"init", "route", "brief", "claim", "dispatch", "followup", "retry", "collect", "cancel", "recover",
+    changes = {"init", "route", "brief", "claim", "dispatch", "followup", "retry", "escalate", "collect", "cancel", "recover",
                "verify", "ready", "merged", "accept", "lesson", "handoff"}
     if (command not in changes and not (command == "plan" and args.action in ("add", "edit"))
             and not (command == "feedback" and args.action in ("import", "resolve"))):
@@ -412,19 +417,19 @@ def update_outputs(args, result):
         records.emit(repo, "route", verify.digest(result), args.job,
                      provider=result["provider"], model=result["model"], effort=result["effort"],
                      reason=result["reason"])
-    if command not in ("dispatch", "followup", "retry", "collect", "verify", "ready", "merged", "accept"):
+    if command not in ("dispatch", "followup", "retry", "escalate", "collect", "verify", "ready", "merged", "accept"):
         workspace.snapshot(repo)
         return
     job = args.job
     with closing(project.open_state(repo)) as db:
         row = project.get_job(db, job)
         route = json.loads(row["route"]) if row["route"] else {}
-    events = {"dispatch": "dispatch", "followup": "followup", "retry": "retry", "collect": "return", "verify": "verify",
-              "ready": "pr_ready", "merged": "merge", "accept": "accept"}
+    events = {"dispatch": "dispatch", "followup": "followup", "retry": "retry", "escalate": "escalate",
+              "collect": "return", "verify": "verify", "ready": "pr_ready", "merged": "merge", "accept": "accept"}
     key = result.get("attempt") or result.get("id") or verify.digest(result)
     fields = {"provider": route.get("provider"), "model": result.get("model") or route.get("model"),
               "effort": route.get("effort"), "status": result.get("state") or result.get("status")}
-    if command in ("dispatch", "followup", "retry", "collect"):
+    if command in ("dispatch", "followup", "retry", "escalate", "collect"):
         fields["cli_version"] = result.get("cli_version")
         fields["attempt_mode"] = result.get("mode")
         fields["prior_attempt"] = result.get("prior_attempt")
@@ -433,7 +438,7 @@ def update_outputs(args, result):
         fields["measurement"] = "reported" if result["usage"] is not None else "unknown"
         fields["execution_state"] = result["execution_state"]
         fields["elapsed_seconds"] = result["elapsed_seconds"]
-    if command in ("dispatch", "followup", "retry"):
+    if command in ("dispatch", "followup", "retry", "escalate"):
         fields["quota_override_reason"] = args.override_quota
         fields["routing_reason"] = route.get("reason")
     if command == "verify":

@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 
 PROVIDERS = ("claude", "codex", "agy")
 JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 TEXT_FIELDS = ("id", "title", "type", "goal", "milestone", "scope")
 LIST_FIELDS = ("depends_on", "may_touch", "leave_alone", "docs", "acceptance", "required_tools")
 SCORED_FIELDS = ("scope_size", "ambiguity", "risk", "verifiability", "independence")
@@ -58,6 +59,11 @@ def init(repo, name):
                 job_id TEXT NOT NULL REFERENCES jobs(id), version INTEGER NOT NULL,
                 content TEXT NOT NULL, digest TEXT NOT NULL,
                 PRIMARY KEY (job_id, version)
+            );
+            CREATE TABLE IF NOT EXISTS route_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL REFERENCES jobs(id),
+                route TEXT NOT NULL
             );
         """)
         db.execute("INSERT OR IGNORE INTO project VALUES (1, ?)", (name,))
@@ -188,22 +194,152 @@ def save_job(db, spec, *, replace=False):
     return {"id": key, "state": "planned"}
 
 
+def _schema_prefix(schema):
+    if schema == "":
+        return ""
+    if schema == "project":
+        return "project."
+    raise ValueError(f"Unsupported schema {schema}")
+
+
+def ensure_route_history(db, *, schema=""):
+    prefix = _schema_prefix(schema)
+    db.execute(f"""
+        CREATE TABLE IF NOT EXISTS {prefix}route_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            job_id TEXT NOT NULL REFERENCES jobs(id),
+            route TEXT NOT NULL
+        )
+    """)
+
+
+def record_route(db, job_id, selection, *, previous=None, schema=""):
+    prefix = _schema_prefix(schema)
+    existing = db.execute(
+        f"SELECT 1 FROM {prefix}route_history WHERE job_id = ? LIMIT 1",
+        (job_id,),
+    ).fetchone()
+    if existing is None and previous is not None:
+        db.execute(f"INSERT INTO {prefix}route_history (job_id, route) VALUES (?, ?)",
+                   (job_id, json_text(previous)))
+    db.execute(f"INSERT INTO {prefix}route_history (job_id, route) VALUES (?, ?)",
+               (job_id, json_text(selection)))
+    db.execute(f"UPDATE {prefix}jobs SET route = ? WHERE id = ?",
+               (json_text(selection), job_id))
+
+
+def route_history(db, job_id):
+    has_table = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'route_history'"
+    ).fetchone()
+    if has_table is not None:
+        rows = db.execute(
+            "SELECT route FROM route_history WHERE job_id = ? ORDER BY id",
+            (job_id,),
+        ).fetchall()
+        if rows:
+            return [json.loads(row["route"]) for row in rows]
+    row = db.execute("SELECT route FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return [json.loads(row["route"])] if row and row["route"] else []
+
+
 def route(db, job_id, provider, model, effort, reason):
-    if provider not in PROVIDERS or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model) or not JOB_ID.fullmatch(effort):
+    if provider not in PROVIDERS or not MODEL_ID.fullmatch(model) or not JOB_ID.fullmatch(effort):
         raise ValueError("Provider, model and effort must be nonempty identifiers")
     if not reason.strip():
         raise ValueError("Route reason is required")
     selection = {"provider": provider, "model": model, "effort": effort,
                  "reason": reason, "source": "manager_selection"}
+    ensure_route_history(db)
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = get_job(db, job_id)
         if row["state"] not in ("planned", "briefed"):
             raise ValueError("Job route is locked after claim")
         if row["route"] != json_text(selection):
-            db.execute("UPDATE jobs SET route = ?, state = 'planned' WHERE id = ?",
-                       (json_text(selection), job_id))
+            previous = json.loads(row["route"]) if row["route"] else None
+            record_route(db, job_id, selection, previous=previous)
+            db.execute("UPDATE jobs SET state = 'planned' WHERE id = ?", (job_id,))
     return {"id": job_id, **selection}
+
+
+def render_brief(job_id, spec, selection):
+    docs = ", ".join(spec["docs"]) or "(none specified)"
+    output = [
+        f"# {job_id} · {spec['title']}",
+        f"Objective: {spec['goal']}",
+        f"Scope: {spec['scope']}",
+        f"Read applicable repository rules and: {docs}",
+        "Update every call site within approved ownership. Request a scope amendment if a caller is outside it.",
+        "Do not change shared documentation unless it appears in may-touch.",
+        "Keep outputs job-local. Do not publish, merge, or launch additional agents.",
+        f"Worker: {selection['provider']} / {selection['model']} / {selection['effort']}",
+    ]
+    if spec["required_tools"]:
+        output.append("Required tools: " + ", ".join(spec["required_tools"]))
+    if spec["type"] != "code":
+        output.append("Report-only job. Produce the requested report without modifying the target repository.")
+    if spec["type"] == "design":
+        output.append("In report.md, describe the options, tradeoffs, recommendation, and questions still open for the human.")
+    if spec.get("orchestration_strategies"):
+        output.extend([
+            "", "## Orchestration strategy interview",
+            "Compare each strategy against the same job scope and acceptance checks.",
+            "For each, describe ownership, handoffs, parallelism, verification, recovery, and expected time and token use.",
+            "Label estimates and state what evidence would change the recommendation.",
+            "Return a comparison and a proposed pilot in report.md. Do not execute the strategies.",
+            *[f"- {item}" for item in spec["orchestration_strategies"]],
+        ])
+    if spec.get("design_pass"):
+        output.extend(["", "## Human design answers (verbatim)", spec["design_answers"]])
+    output.extend(["", "## May touch", *[f"- {item}" for item in spec["may_touch"]]])
+    output.extend(["", "## Leave alone", *[f"- {item}" for item in spec["leave_alone"]]])
+    if spec["type"] == "code":
+        output.extend([
+            "", "## Scope rules",
+            "- You may read any file in the repository.",
+            "- Change only the paths listed under May touch.",
+            "- Never edit any path listed under Leave alone, even for small or helpful fixes.",
+            "- If the job seems to need a change outside May touch, do not make it: finish everything you can inside scope, commit it, and describe the needed change under UNSURE.",
+            "- Tests or commands that cannot run in your sandbox (for example network or local sockets) are not blockers: commit your work and list them under UNSURE, because the runner reruns the full suite outside the sandbox.",
+            "- Always commit completed in-scope work before replying.",
+            "- Reply STATUS blocked or failed only when the acceptance checks cannot be met inside scope at all.",
+        ])
+    else:
+        output.extend([
+            "", "## Scope rules",
+            "- You may read any file in the repository, without modifying repository files.",
+            "- Never edit any path listed under Leave alone, even for small or helpful fixes.",
+            "- If the job seems to need a change or access outside scope, do not modify repository files: finish everything you can in report.md and describe what is needed under UNSURE.",
+            "- Tests or commands that cannot run in your sandbox (for example network or local sockets) are not blockers: finish report.md and list them under UNSURE.",
+            "- Reply STATUS blocked or failed only when the acceptance checks cannot be met inside scope at all.",
+        ])
+    output.extend(["", "## Acceptance checks", *[f"- {item}" for item in spec["acceptance"]]])
+    output.extend([
+        "", "End your reply with these four field lines:",
+        "COMMITS|PR: commit IDs, PR reference, or none",
+        "STATUS: exactly one of done, complete, completed, success, passed, or ok when successful; otherwise state blocked or failed",
+        "TESTS: suite N passed [M failed] [K skipped]; other-suite N passed, or none",
+        "UNSURE: unresolved issues or none",
+        "When running Python self-checks, use python3 -B to avoid leaving bytecode caches in the worktree.",
+    ])
+    return "\n".join(output) + "\n"
+
+
+def save_brief_version(db, job_id, spec, selection, *, schema=""):
+    prefix = _schema_prefix(schema)
+    content = render_brief(job_id, spec, selection)
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    previous = db.execute(
+        f"SELECT version, digest FROM {prefix}briefs WHERE job_id = ? ORDER BY version DESC LIMIT 1",
+        (job_id,),
+    ).fetchone()
+    if previous and previous["digest"] == digest:
+        version = previous["version"]
+    else:
+        version = previous["version"] + 1 if previous else 1
+        db.execute(f"INSERT INTO {prefix}briefs VALUES (?, ?, ?, ?)", (job_id, version, content, digest))
+    return {"version": version, "sha256": digest, "content": content}
 
 
 def brief(db, job_id, *, show=False):
@@ -221,80 +357,11 @@ def brief(db, job_id, *, show=False):
                 raise ValueError("Accept the build's design job dependencies before briefing it")
             if not spec.get("design_answers"):
                 raise ValueError("Record the human's design answers in design_answers before briefing the build")
-        docs = ", ".join(spec["docs"]) or "(none specified)"
-        output = [
-            f"# {job_id} · {spec['title']}",
-            f"Objective: {spec['goal']}",
-            f"Scope: {spec['scope']}",
-            f"Read applicable repository rules and: {docs}",
-            "Update every call site within approved ownership. Request a scope amendment if a caller is outside it.",
-            "Do not change shared documentation unless it appears in may-touch.",
-            "Keep outputs job-local. Do not publish, merge, or launch additional agents.",
-            f"Worker: {selection['provider']} / {selection['model']} / {selection['effort']}",
-        ]
-        if spec["required_tools"]:
-            output.append("Required tools: " + ", ".join(spec["required_tools"]))
-        if spec["type"] != "code":
-            output.append("Report-only job. Produce the requested report without modifying the target repository.")
-        if spec["type"] == "design":
-            output.append("In report.md, describe the options, tradeoffs, recommendation, and questions still open for the human.")
-        if spec.get("orchestration_strategies"):
-            output.extend([
-                "", "## Orchestration strategy interview",
-                "Compare each strategy against the same job scope and acceptance checks.",
-                "For each, describe ownership, handoffs, parallelism, verification, recovery, and expected time and token use.",
-                "Label estimates and state what evidence would change the recommendation.",
-                "Return a comparison and a proposed pilot in report.md. Do not execute the strategies.",
-                *[f"- {item}" for item in spec["orchestration_strategies"]],
-            ])
-        if spec.get("design_pass"):
-            output.extend(["", "## Human design answers (verbatim)", spec["design_answers"]])
-        output.extend(["", "## May touch", *[f"- {item}" for item in spec["may_touch"]]])
-        output.extend(["", "## Leave alone", *[f"- {item}" for item in spec["leave_alone"]]])
-        if spec["type"] == "code":
-            output.extend([
-                "", "## Scope rules",
-                "- You may read any file in the repository.",
-                "- Change only the paths listed under May touch.",
-                "- Never edit any path listed under Leave alone, even for small or helpful fixes.",
-                "- If the job seems to need a change outside May touch, do not make it: finish everything you can inside scope, commit it, and describe the needed change under UNSURE.",
-                "- Tests or commands that cannot run in your sandbox (for example network or local sockets) are not blockers: commit your work and list them under UNSURE, because the runner reruns the full suite outside the sandbox.",
-                "- Always commit completed in-scope work before replying.",
-                "- Reply STATUS blocked or failed only when the acceptance checks cannot be met inside scope at all.",
-            ])
-        else:
-            output.extend([
-                "", "## Scope rules",
-                "- You may read any file in the repository, without modifying repository files.",
-                "- Never edit any path listed under Leave alone, even for small or helpful fixes.",
-                "- If the job seems to need a change or access outside scope, do not modify repository files: finish everything you can in report.md and describe what is needed under UNSURE.",
-                "- Tests or commands that cannot run in your sandbox (for example network or local sockets) are not blockers: finish report.md and list them under UNSURE.",
-                "- Reply STATUS blocked or failed only when the acceptance checks cannot be met inside scope at all.",
-            ])
-        output.extend(["", "## Acceptance checks", *[f"- {item}" for item in spec["acceptance"]]])
-        output.extend([
-            "", "End your reply with these four field lines:",
-            "COMMITS|PR: commit IDs, PR reference, or none",
-            "STATUS: exactly one of done, complete, completed, success, passed, or ok when successful; otherwise state blocked or failed",
-            "TESTS: suite N passed [M failed] [K skipped]; other-suite N passed, or none",
-            "UNSURE: unresolved issues or none",
-            "When running Python self-checks, use python3 -B to avoid leaving bytecode caches in the worktree.",
-        ])
-        content = "\n".join(output) + "\n"
-        digest = hashlib.sha256(content.encode()).hexdigest()
-        previous = db.execute(
-            "SELECT version, digest FROM briefs WHERE job_id = ? ORDER BY version DESC LIMIT 1",
-            (job_id,),
-        ).fetchone()
-        if previous and previous["digest"] == digest:
-            version = previous["version"]
-        else:
-            version = previous["version"] + 1 if previous else 1
-            db.execute("INSERT INTO briefs VALUES (?, ?, ?, ?)", (job_id, version, content, digest))
+        saved = save_brief_version(db, job_id, spec, selection)
         db.execute("UPDATE jobs SET state = 'briefed' WHERE id = ?", (job_id,))
-    result = {"id": job_id, "state": "briefed", "version": version, "sha256": digest}
+    result = {"id": job_id, "state": "briefed", "version": saved["version"], "sha256": saved["sha256"]}
     if show:
-        result["content"] = content
+        result["content"] = saved["content"]
     return result
 
 
