@@ -4,6 +4,15 @@ Open each main task in a fresh Claude Remote Control session. Read
 `~/.agentrun/LESSONS.md` if it exists, then run `agentrun status --json` in the
 initialized repository. Project records remain on disk when a manager session ends.
 
+Start `agentrun workspace serve` in the background from the initialized repository for the
+session's lifetime only (do not use tmux, systemd, or another persistent service), then confirm
+the view's URL returns HTTP 200. When the view is reached through a proxy (for example,
+`tailscale serve` forwarding to `127.0.0.1:8765`), add the proxy hostname to
+`workspace.allowed_hosts` in `.agentrun/config.json`. Viewing status must not spend tokens: the
+server renders current state itself, so do not rebuild or republish artifacts to keep the view
+current; `agentrun workspace build` and `agentrun workspace publish` remain for the private
+Artifact hand-off in step 6.
+
 1. Create jobs with explicit scope, ownership, leave-alone paths, dependencies, docs, and
    acceptance checks. Split unsettled design questions into report jobs. Update callers within
    approved scope, and amend or resequence jobs whose callers overlap.
