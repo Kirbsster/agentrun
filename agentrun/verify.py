@@ -255,7 +255,11 @@ def worker_succeeded(status, successes):
     return False
 
 
-def verify(db, repo, job):
+def verify(db, repo, job, *, override_worker_status=None):
+    if override_worker_status is not None:
+        if not isinstance(override_worker_status, str) or not override_worker_status.strip():
+            raise ValueError("Worker status override reason cannot be empty")
+        override_worker_status = override_worker_status.strip()
     row = project.get_job(db, job)
     if row["state"] not in ("returned", "verified", "ready"):
         raise ValueError("Collect a valid worker reply before verification")
@@ -269,6 +273,9 @@ def verify(db, repo, job):
         collected = json.loads(attempt["result"]) if attempt is not None and attempt["result"] else {}
     reply = collected.get("reply") or {}
     worker_passed = worker_succeeded(reply.get("STATUS", ""), successes)
+    override_used = override_worker_status is not None and not worker_passed
+    override_reason = override_worker_status if override_used else None
+    status_accepted = worker_passed or override_used
     info = details(db, job)
     common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     with claim.repository_lock(common) as directory:
@@ -290,13 +297,13 @@ def verify(db, repo, job):
             bool(changed) and all(check["status"] == "clean" for check in merges.values())
             if info["branch"] else head == info["head"]
         )
-    test_log = attempts.private_directory(repo, f"verify-{uuid.uuid4().hex}") if mandatory_git and worker_passed else None
+    test_log = attempts.private_directory(repo, f"verify-{uuid.uuid4().hex}") if mandatory_git and status_accepted else None
     suites = [test_suite(repo, head, main, command, settings, test_log) for command in commands] if test_log else []
     with claim.repository_lock(common) as directory:
         _, last_head, last_main, last_others = refs(repo, directory, info)
         stable = (head, main, others) == (last_head, last_main, last_others)
         final_clean = clean(worktree, generated if info["branch"] else ())
-        good = stable and final_clean and mandatory_git and worker_passed and all(
+        good = stable and final_clean and mandatory_git and status_accepted and all(
             suite["status"] in ("pass", "flake") for suite in suites
         )
         report = {
@@ -307,6 +314,7 @@ def verify(db, repo, job):
             "test_logs": str(test_log.relative_to(repo)) if test_log else None,
             "clean": pristine and final_clean, "refs_stable": stable,
             "claim_base_preserved": original_present, "worker_reported_success": worker_passed,
+            "worker_status_overridden": override_used, "worker_status_override_reason": override_reason,
             "changed_paths": changed, "paths_in_history": touched, "merge_commits": merges_in_history,
             "scope_violations": violations, "merge_checks": merges, "tests": suites,
         }

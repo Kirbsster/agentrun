@@ -432,9 +432,22 @@ def payload(repo, db, row):
     brief = current["content"]
     mode = profile.get("mode", "dispatch")
     if mode == "followup":
+        if spec["type"] == "code":
+            scope_reminder = (
+                "You may read any file, but change only May touch paths and never edit Leave alone paths. "
+                "Commit completed in-scope work before replying, list out-of-scope needs or sandbox-blocked tests "
+                "under UNSURE, and reply STATUS blocked or failed only when acceptance checks cannot be met inside scope at all. "
+            )
+        else:
+            scope_reminder = (
+                "You may read any file without modifying repository files, and never edit Leave alone paths. "
+                "Finish report.md, list out-of-scope needs or sandbox-blocked checks under UNSURE, "
+                "and reply STATUS blocked or failed only when acceptance checks cannot be met inside scope at all. "
+            )
         brief = (
             "Continue the original job in this same session and worktree. Keep its scope, acceptance checks, "
-            "and restrictions. End your reply with the four contract field lines: COMMITS|PR, STATUS, TESTS, UNSURE.\n"
+            f"and restrictions. {scope_reminder}"
+            "End your reply with the four contract field lines: COMMITS|PR, STATUS, TESTS, UNSURE.\n"
             f"Manager's follow-up:\n{profile['note']}\n"
         )
     elif mode == "retry":
