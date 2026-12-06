@@ -63,7 +63,11 @@ def parse_args(argv):
     collect = project_command("collect")
     collect.add_argument("job")
     collect.add_argument("--reparse", action="store_true", help="Reparse a saved reply after a parsing failure")
-    for name in ("cancel", "inspect", "verify", "ready", "merged", "accept"):
+    verify_command = project_command("verify")
+    verify_command.add_argument("job")
+    verify_command.add_argument("--override-worker-status", metavar="REASON",
+                                help="Run verification even when the worker STATUS was not a success")
+    for name in ("cancel", "inspect", "ready", "merged", "accept"):
         project_command(name).add_argument("job")
     for name in ("workers", "recover"):
         project_command(name)
@@ -366,7 +370,7 @@ def run(args):
             location = result["pr"]["url"] if result["pr"] else result["worktree"]
             return result, f"{args.job} · claimed · {location}"
         if args.command == "verify":
-            result = verify.verify(db, repo, args.job)
+            result = verify.verify(db, repo, args.job, override_worker_status=args.override_worker_status)
             return result, f"{args.job} · verification {result['status']}"
         if args.command == "trial-merge":
             result = verify.trial_merge(db, repo, args.left, args.right, args.profile)
@@ -435,6 +439,8 @@ def update_outputs(args, result):
     if command == "verify":
         fields["verified_head"] = result["head"]
         fields["scope_violations"] = len(result["scope_violations"])
+        if result.get("worker_status_overridden"):
+            fields["worker_status_override_reason"] = result.get("worker_status_override_reason")
     event = "return_reparsed" if command == "collect" and result.get("previous_collection") else events[command]
     records.emit(repo, event, key, job, **fields)
     workspace.snapshot(repo)

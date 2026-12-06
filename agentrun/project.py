@@ -249,8 +249,29 @@ def brief(db, job_id, *, show=False):
             ])
         if spec.get("design_pass"):
             output.extend(["", "## Human design answers (verbatim)", spec["design_answers"]])
-        for key, label in (("may_touch", "May touch"), ("leave_alone", "Leave alone"), ("acceptance", "Acceptance checks")):
-            output.extend(["", f"## {label}", *[f"- {item}" for item in spec[key]]])
+        output.extend(["", "## May touch", *[f"- {item}" for item in spec["may_touch"]]])
+        output.extend(["", "## Leave alone", *[f"- {item}" for item in spec["leave_alone"]]])
+        if spec["type"] == "code":
+            output.extend([
+                "", "## Scope rules",
+                "- You may read any file in the repository.",
+                "- Change only the paths listed under May touch.",
+                "- Never edit any path listed under Leave alone, even for small or helpful fixes.",
+                "- If the job seems to need a change outside May touch, do not make it: finish everything you can inside scope, commit it, and describe the needed change under UNSURE.",
+                "- Tests or commands that cannot run in your sandbox (for example network or local sockets) are not blockers: commit your work and list them under UNSURE, because the runner reruns the full suite outside the sandbox.",
+                "- Always commit completed in-scope work before replying.",
+                "- Reply STATUS blocked or failed only when the acceptance checks cannot be met inside scope at all.",
+            ])
+        else:
+            output.extend([
+                "", "## Scope rules",
+                "- You may read any file in the repository, without modifying repository files.",
+                "- Never edit any path listed under Leave alone, even for small or helpful fixes.",
+                "- If the job seems to need a change or access outside scope, do not modify repository files: finish everything you can in report.md and describe what is needed under UNSURE.",
+                "- Tests or commands that cannot run in your sandbox (for example network or local sockets) are not blockers: finish report.md and list them under UNSURE.",
+                "- Reply STATUS blocked or failed only when the acceptance checks cannot be met inside scope at all.",
+            ])
+        output.extend(["", "## Acceptance checks", *[f"- {item}" for item in spec["acceptance"]]])
         output.extend([
             "", "End your reply with these four field lines:",
             "COMMITS|PR: commit IDs, PR reference, or none",
