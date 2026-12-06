@@ -294,6 +294,47 @@ sample sizes, resolved model IDs where reported, provider-specific token breakdo
 unknowns. The published version is immutable. The repository supplies the interview fixtures
 and grading evidence.
 
+### Escalate to a higher model tier
+
+Configure optional `routing.ladders` in `.agentrun/config.json` to map each provider to an ordered
+list of tiers, lowest first:
+
+```json
+{
+  "routing": {
+    "ladders": {
+      "agy": [
+        {"model": "gemini-4-neon-low", "effort": "low"},
+        {"model": "gemini-4-neon-medium", "effort": "medium"},
+        {"model": "gemini-4-neon-high", "effort": "high"}
+      ],
+      "codex": [
+        {"model": "gpt-6.2-sol", "effort": "low"},
+        {"model": "gpt-6.2-sol", "effort": "medium"},
+        {"model": "gpt-6.2-sol", "effort": "high"}
+      ]
+    }
+  }
+}
+```
+
+When a ladder is configured for a candidate's provider, `agentrun route A1` previews the ladder's
+lowest tier as the suggested starting tier and the next tier for escalation. After collecting a
+failed or unsatisfactory attempt, escalate explicitly to the next higher tier (or pick a specific
+higher tier on the same ladder with `--model` and `--effort`):
+
+```sh
+agentrun escalate A1 --reason 'Low tier failed the edge-case tests'
+agentrun escalate A1 --model gemini-4-neon-high --effort high --reason 'Jump to top tier'
+```
+
+Escalation updates the job's route with `source: "escalation"`, records the route history shown by
+`agentrun routing report`, writes a new brief version naming the new tier, and starts a fresh
+provider session on the existing claim and worktree while preserving committed work. Escalation
+attempts count against the job spec's `escalation_limit` (`null` defaults to `1`; `0` forbids
+escalation) rather than `attempt_limit`, and still go through normal admission, quota, and
+concurrency checks.
+
 ### Recommend a route and review policy
 
 In project configuration, set `routing.profile` to a reviewed version and provide

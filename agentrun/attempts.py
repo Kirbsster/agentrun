@@ -18,6 +18,7 @@ TERMINAL = ("exited", "cancelled", "timed_out", "interrupted", "launch_failed")
 ACTIVE_SQL = "('queued','starting','running','external')"
 START_STATES = {"dispatch": ("claimed",), "followup": ("returned", "failed", "verified"),
                 "retry": ("returned", "failed", "verified"),
+                "escalate": ("returned", "failed", "verified"),
                 "handoff": ("claimed", "returned", "failed", "verified")}
 
 
@@ -171,29 +172,39 @@ def checked_worktree(repo, details):
     return path, head
 
 
-def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None):
+def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, model=None, effort=None):
     repo = Path(repo).resolve()
     if override is not None and not override.strip():
         raise ValueError("Quota override reason cannot be empty")
-    if mode in ("followup", "retry") and (not isinstance(note, str) or not note.strip() or len(note) > 8000 or "\0" in note):
-        raise ValueError("Provide a continuation instruction or retry reason of at most 8000 characters")
+    if mode in ("followup", "retry", "escalate") and (not isinstance(note, str) or not note.strip() or len(note) > 8000 or "\0" in note):
+        raise ValueError("Provide a continuation instruction, retry reason or escalation reason of at most 8000 characters")
     config, shared = policy.settings(repo), policy.shared()
     with closing(project.open_state(repo)) as project_db:
         row = project.get_job(project_db, job)
         if row["state"] == "running":
-            with closing(connect()) as db:
-                previous = latest(db, repo, job)
-                if same_request(previous, mode, note, handoff):
-                    if handoff and previous["state"] == "external":
-                        with closing(connect(repo)) as attached:
-                            return prepare_handoff(repo, attached, previous)
-                    return summary(previous)
+            if mode != "escalate":
+                with closing(connect()) as db:
+                    previous = latest(db, repo, job)
+                    if same_request(previous, mode, note, handoff):
+                        if handoff and previous["state"] == "external":
+                            with closing(connect(repo)) as attached:
+                                return prepare_handoff(repo, attached, previous)
+                        return summary(previous)
             raise ValueError("Collect the current attempt before starting another")
         if row["state"] not in START_STATES[mode]:
             raise ValueError("Job must be claimed before dispatch" if mode == "dispatch"
+                             else "Collect an attempt before escalating" if mode == "escalate"
                              else "Collect an attempt before a follow-up or retry")
         route = json.loads(row["route"])
         details = json.loads(project_db.execute("SELECT details FROM job_claims WHERE job_id = ?", (job,)).fetchone()[0])
+    if mode == "escalate":
+        from . import routing
+        target = routing.ladder_step(config, route["provider"], route["model"], route["effort"],
+                                     target_model=model, target_effort=effort)
+        effective_model = target["model"]
+    else:
+        target = None
+        effective_model = route["model"]
     with closing(connect()) as history:
         prior = latest(history, repo, job)
     worktree, start_head = checked_worktree(repo, details)
@@ -216,26 +227,36 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None):
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
             if not override:
                 raise ValueError("Quota refresh failed. Inspect quota or provide --override-quota with a reason.") from error
-            readings = (headroom(provider, account, shared, route["model"])[0], False)
+            readings = (headroom(provider, account, shared, effective_model)[0], False)
         else:
-            readings = headroom(provider, account, shared, route["model"])
+            readings = headroom(provider, account, shared, effective_model)
     else:
-        readings = headroom(provider, account, shared, route["model"])
+        readings = headroom(provider, account, shared, effective_model)
     cli_version = None if handoff else adapters.version(provider, repo)
 
     attempt = uuid.uuid4().hex
     with closing(connect(repo)) as db:
+        if mode == "escalate":
+            project.ensure_route_history(db, schema="project")
         with db:
             db.execute("BEGIN IMMEDIATE")
             current = db.execute("SELECT state, route, spec FROM project.jobs WHERE id = ?", (job,)).fetchone()
             previous = latest(db, repo, job)
             if current["state"] not in START_STATES[mode]:
-                if current["state"] == "running" and same_request(previous, mode, note, handoff):
+                if mode != "escalate" and current["state"] == "running" and same_request(previous, mode, note, handoff):
                     return summary(previous)
                 raise ValueError("Job is no longer dispatchable")
             spec = json.loads(current["spec"])
-            count = db.execute("SELECT count(*) FROM attempts WHERE repo = ? AND job = ?", (str(repo), job)).fetchone()[0]
-            if count >= spec["attempt_limit"]:
+            attempt_rows = db.execute("SELECT profile FROM attempts WHERE repo = ? AND job = ?", (str(repo), job)).fetchall()
+            escalations = sum(json.loads(entry["profile"]).get("mode") == "escalate" for entry in attempt_rows)
+            ordinary = len(attempt_rows) - escalations
+            if mode == "escalate":
+                escalation_limit = spec.get("escalation_limit")
+                if escalation_limit is None:
+                    escalation_limit = 1
+                if escalations >= escalation_limit:
+                    raise ValueError("Job escalation limit reached")
+            elif ordinary >= spec["attempt_limit"]:
                 raise ValueError("Job attempt limit reached")
             if current["state"] != "claimed" and (previous is None or not previous["result"]):
                 raise ValueError("Collect the previous attempt first")
@@ -253,14 +274,37 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None):
                     raise ValueError("No usable session ID from the previous attempt. Use retry.")
                 anchor = json.loads(previous["profile"]).get("report_anchor", previous["id"])
             reserved = admit(db, repo, provider, account, config, shared, readings, override)
-            version = db.execute("SELECT MAX(version) FROM project.briefs WHERE job_id = ?", (job,)).fetchone()[0]
+            if mode == "escalate":
+                current_route = json.loads(current["route"])
+                target = routing.ladder_step(config, current_route["provider"], current_route["model"],
+                                             current_route["effort"], target_model=model, target_effort=effort)
+                previous_route = {
+                    "provider": current_route["provider"],
+                    "model": current_route["model"],
+                    "effort": current_route["effort"],
+                    "source": current_route.get("source"),
+                    "reason": current_route.get("reason"),
+                }
+                new_route = {
+                    "provider": current_route["provider"],
+                    "model": target["model"],
+                    "effort": target["effort"],
+                    "reason": note,
+                    "source": "escalation",
+                    "previous_route": previous_route,
+                }
+                project.record_route(db, job, new_route, previous=current_route, schema="project")
+                version = project.save_brief_version(db, job, spec, new_route, schema="project")["version"]
+                route_snapshot = new_route | {"cli_version": cli_version}
+            else:
+                version = db.execute("SELECT MAX(version) FROM project.briefs WHERE job_id = ?", (job,)).fetchone()[0]
+                route_snapshot = json.loads(current["route"]) | {"cli_version": cli_version}
             now = time.time()
             runtime = spec["runtime_seconds"]
             selected_profile = {key: profile[key] for key in ("allow_git_metadata", "allowed_tools", "commit_trailer")
                                 if key in profile}
             selected_profile.update(mode=mode, note=note, session=session, start_head=start_head,
                                     prior_attempt=previous["id"] if previous else None, report_anchor=anchor, handoff=handoff)
-            route_snapshot = json.loads(current["route"]) | {"cli_version": cli_version}
             db.execute("""
                 INSERT INTO attempts (id, repo, job, provider, account, route, profile, brief_version,
                                       state, created, deadline, reserve, override_reason)
@@ -295,6 +339,7 @@ def summary(row):
         "exit_code", "cancel_requested",
     )} | {"collected": row["result"] is not None, "requested_model": route["model"],
           "effort": route["effort"], "cli_version": route.get("cli_version"),
+          "brief_version": row["brief_version"],
           "mode": request.get("mode", "dispatch"), "prior_attempt": request.get("prior_attempt"),
           "needs_external_confirmation": row["state"] == "external" and
           (bool(row["cancel_requested"]) or row["deadline"] <= time.time())}
@@ -454,6 +499,18 @@ def payload(repo, db, row):
     elif mode == "retry":
         brief += ("\nThis is a fresh session in the existing claim. Inspect all prior changes before editing.\n"
                   f"Manager's reason for retry:\n{profile['note']}\n")
+    elif mode == "escalate":
+        route_info = json.loads(row["route"])
+        previous = route_info.get("previous_route") or {}
+        lower = (f"{previous['provider']} / {previous['model']} / {previous['effort']}"
+                 if previous.get("provider") and previous.get("model") and previous.get("effort")
+                 else "a lower tier")
+        brief += (
+            f"\nThis is an escalated attempt in a fresh session on the existing claim. "
+            f"A lower tier ({lower}) attempted the job first. "
+            "Inspect all prior changes before editing.\n"
+            f"Manager's reason for escalation:\n{profile['note']}\n"
+        )
     trailer = profile.get("commit_trailer")
     if spec["type"] == "code" and trailer:
         if not isinstance(trailer, str) or len(trailer) > 240 or not trailer.isprintable():
