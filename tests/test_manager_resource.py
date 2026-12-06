@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,9 +44,24 @@ class ManagerResourceTests(unittest.TestCase):
 
     def test_wheel_includes_manager_instructions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src_copy = tmp_path / "src"
+            wheel_dir = tmp_path / "wheels"
+            wheel_dir.mkdir()
+            shutil.copytree(
+                REPO_ROOT,
+                src_copy,
+                ignore=shutil.ignore_patterns(
+                    ".git",
+                    "build",
+                    "*.egg-info",
+                    "__pycache__",
+                    ".agentrun",
+                ),
+            )
             proc = subprocess.run(
-                [sys.executable, "-m", "pip", "wheel", ".", "--no-deps", "-w", tmp],
-                cwd=REPO_ROOT,
+                [sys.executable, "-m", "pip", "wheel", ".", "--no-deps", "-w", str(wheel_dir)],
+                cwd=src_copy,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -63,9 +79,9 @@ class ManagerResourceTests(unittest.TestCase):
                         "--no-deps",
                         "--no-build-isolation",
                         "-w",
-                        tmp,
+                        str(wheel_dir),
                     ],
-                    cwd=REPO_ROOT,
+                    cwd=src_copy,
                     capture_output=True,
                     text=True,
                     check=False,
@@ -75,8 +91,8 @@ class ManagerResourceTests(unittest.TestCase):
                     summary = detail[-1] if detail else f"exit {proc.returncode}"
                     self.skipTest(f"wheel build unavailable offline: {summary}")
 
-            wheels = list(Path(tmp).glob("agentrun-*.whl"))
-            self.assertEqual(len(wheels), 1, f"expected one wheel in {tmp}, found {wheels}")
+            wheels = list(wheel_dir.glob("agentrun-*.whl"))
+            self.assertEqual(len(wheels), 1, f"expected one wheel in {wheel_dir}, found {wheels}")
             with zipfile.ZipFile(wheels[0]) as zf:
                 names = set(zf.namelist())
                 self.assertIn("agentrun/manager_instructions.md", names)
