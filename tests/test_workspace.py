@@ -221,6 +221,71 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("Private title", rendered)
         self.assertNotIn("private result", json.dumps(snapshot))
 
+    def test_job_specs_are_opt_in_and_public_entries_take_precedence(self):
+        goal = " ".join(f"word{index:02}" for index in range(60))
+        spec = {
+            "id": "A1", "title": "<Internal title>", "summary": "Internal <description>",
+            "type": "code", "goal": goal, "milestone": "M1", "scope": "Workspace",
+            "may_touch": ["agentrun/workspace.py"], "acceptance": ["Workspace tests pass"],
+        }
+        with contextlib.closing(project.open_state(self.repo)) as db:
+            project.save_job(db, spec)
+            project.save_job(db, {key: value for key, value in spec.items() if key != "summary"}
+                             | {"id": "A2", "title": "Goal-only title"})
+            project.save_job(db, spec | {"id": "A3", "title": "Overridden title"})
+        settings = {"public_jobs": {"A3": {"title": "Public title", "summary": "Public summary"}}}
+        for opt_out in ({}, {"show_job_specs": False}, {"show_job_specs": "true"}):
+            snapshot = workspace.state(self.repo, settings | opt_out)
+            rendered = workspace.render(snapshot)
+            self.assertEqual([(job["title"], job["summary"]) for job in snapshot["jobs"][:2]],
+                             [("A1", ""), ("A2", "")])
+            for private in ("Internal title", "Internal &lt;description&gt;", "Goal-only title", "word00"):
+                self.assertNotIn(private, rendered)
+
+        snapshot = workspace.state(self.repo, settings | {"show_job_specs": True})
+        rendered = workspace.render(snapshot)
+        tab, body = rendered.split('id="job-A1">', 1)[1].split("</summary>", 1)
+        self.assertIn("&lt;Internal title&gt;", tab)
+        self.assertIn('<p class="job-description">Internal &lt;description&gt;</p>', body)
+        shortened = snapshot["jobs"][1]["summary"]
+        self.assertLessEqual(len(shortened), 320)
+        self.assertGreater(len(shortened), 310)
+        self.assertTrue(shortened.endswith("…"))
+        self.assertTrue(goal.startswith(shortened[:-1] + " "))
+        self.assertIn(shortened, rendered)
+        self.assertEqual((snapshot["jobs"][2]["title"], snapshot["jobs"][2]["summary"]),
+                         ("Public title", "Public summary"))
+        self.assertNotIn("Overridden title", rendered)
+
+    def test_state_exposes_handoff_confirmation_and_verification_failure(self):
+        spec = {
+            "id": "A1", "title": "Internal title", "type": "code", "goal": "Run checks",
+            "milestone": "M1", "scope": "Workspace", "acceptance": ["Workspace tests pass"],
+            "may_touch": ["agentrun/workspace.py"],
+        }
+        with contextlib.closing(project.open_state(self.repo)) as db, db:
+            project.save_job(db, spec)
+            project.save_job(db, spec | {"id": "A2"})
+            db.execute("UPDATE jobs SET state = 'running' WHERE id = 'A1'")
+            db.execute("UPDATE jobs SET state = 'returned' WHERE id = 'A2'")
+            db.execute("CREATE TABLE verification (job TEXT, report TEXT)")
+            db.execute("INSERT INTO verification VALUES ('A2', ?)",
+                       (json.dumps({"status": "fail", "tests": []}),))
+        with contextlib.closing(attempts.connect()) as db, db:
+            db.execute(
+                "INSERT INTO attempts (id, repo, job, provider, account, route, profile, brief_version, "
+                "state, created, deadline, reserve, cancel_requested) "
+                "VALUES ('external', ?, 'A1', 'claude', 'test', ?, '{}', 1, 'external', 100, 200, 0, 1)",
+                (str(self.repo), json.dumps({"model": "haiku", "effort": "low"})),
+            )
+        snapshot = workspace.state(self.repo, {})
+        self.assertTrue(snapshot["jobs"][0]["needs_external_confirmation"])
+        self.assertTrue(snapshot["jobs"][1]["verification_failed"])
+        rendered = workspace.render(snapshot)
+        for text in ('<strong>Confirm the external session</strong>', '<strong>Review failure</strong>',
+                     'id="issue-A1-handoff"', 'id="issue-A2-verification"'):
+            self.assertIn(text, rendered)
+
 
 class WorkspaceRenderTests(unittest.TestCase):
     def setUp(self):
@@ -278,7 +343,7 @@ class WorkspaceRenderTests(unittest.TestCase):
         rendered = workspace.render(self.snapshot)
         card = rendered.split('id="job-A1">', 1)[1].split("</details>", 1)[0]
         summary, body = card.split("</summary>", 1)
-        for fragment in ('>A1</strong>', 'Example job', 'class="badge state-complete">ready',
+        for fragment in ('>A1</strong>', 'Example job', 'Waiting for you', 'Merge PR #42',
                          'codex / gpt-6.2-sol', '1.1M tokens', '1m 32s elapsed', f'href="{pr}"'):
             self.assertIn(fragment, summary)
         self.assertEqual(re.findall(r'class="token-segment (\w+)"', body),
@@ -467,12 +532,51 @@ class WorkspaceRenderTests(unittest.TestCase):
         rendered = workspace.render(self.snapshot)
         self.assertIn('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
                       'style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">', rendered)
-        self.assertEqual(re.findall(r"https?://[^\s\"]+", rendered), [pr])
+        self.assertEqual(re.findall(r"https?://[^\s\"]+", rendered), [pr, pr])
         self.assertIn(f'href="{pr}"', rendered)
         for anchor in ("job-A1", "job-A2", "issue-A1-merge", "design-D1"):
             self.assertIn(f'id="{anchor}"', rendered)
         for text in ("<script", "private worker output", "private prompt"):
             self.assertNotIn(text, rendered)
+
+    def test_status_badges_and_attention_panel(self):
+        pr = "https://github.com/example/repo/pull/21"
+        cases = [
+            ({"state": "ready", "pr": pr}, "Waiting for you", "Merge PR #21"),
+            ({"state": "briefed"}, "Waiting for you", "Approve dispatch"),
+            ({"state": "running", "attempt_state": "external", "needs_external_confirmation": True},
+             "Waiting for you", "Confirm the external session"),
+            ({"state": "returned"}, "Manager action", "Collect and verify"),
+            ({"state": "verified"}, "Manager action", "Mark ready"),
+            ({"state": "failed"}, "Manager action", "Review failure"),
+            ({"state": "returned", "verification_failed": True}, "Manager action", "Review failure"),
+            ({"state": "claiming"}, "Working", "Elapsed unknown"),
+            ({"state": "claimed", "attempt_state": "running"}, "Working", "2m 5s elapsed"),
+            ({"state": "merged"}, "Done", "PR merged"),
+            ({"state": "accepted"}, "Done", "Report accepted"),
+            ({"state": "planned"}, "Planned", "Prepare the brief"),
+        ]
+        for index, (fields, _, _) in enumerate(cases):
+            self.snapshot["jobs"].append({
+                "id": f"A{index}", "title": f"Job title {index:02}", "summary": "",
+                "pr": None, "depends_on": [], "attempt_state": None,
+            } | fields)
+        self.snapshot["workers"]["A8"] = {"started_at": 100, "state": "running", "provider": "codex"}
+        with patch.object(workspace.time, "time", return_value=225):
+            rendered = workspace.render(self.snapshot)
+        panel = rendered.split('<h2 id="attention-heading">Needs your attention</h2>', 1)[1].split("</section>", 1)[0]
+        self.assertLess(rendered.index('id="quota-agy"'), rendered.index('id="attention-heading"'))
+        self.assertEqual(re.findall(r'href="#job-([^"]+)"', panel), ["A0", "A1", "A2"])
+        self.assertIn(f'href="{pr}"', panel)
+        for index, (_, group, step) in enumerate(cases):
+            with self.subTest(index=index):
+                tab = rendered.split(f'id="job-A{index}">', 1)[1].split("</summary>", 1)[0]
+                self.assertIn(f"</span> {group}</span>", tab)
+                self.assertIn(f"<strong>{step}</strong>", tab)
+                if group == "Waiting for you":
+                    self.assertIn(f"Job title {index:02}</a> · {step}", panel)
+        self.snapshot["jobs"] = self.snapshot["jobs"][3:]
+        self.assertIn("<p>Nothing needs you</p>", workspace.render(self.snapshot))
 
 
 if __name__ == "__main__":
