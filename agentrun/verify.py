@@ -241,6 +241,20 @@ def test_suite(repo, head, main, command, settings, directory):
     return report
 
 
+def worker_succeeded(status, successes):
+    if not isinstance(status, str):
+        return False
+    normalized = re.sub(r"^[\s*_`]+|[\s*_`]+$", "", status)
+    normalized = re.sub(r"[\s.,;:!?*_`]+$", "", normalized).casefold()
+    if not normalized:
+        return False
+    for item in successes:
+        target = item.strip().casefold()
+        if target and re.match(rf"{re.escape(target)}(?:$|\s|[^\w\s])", normalized):
+            return True
+    return False
+
+
 def verify(db, repo, job):
     row = project.get_job(db, job)
     if row["state"] not in ("returned", "verified", "ready"):
@@ -254,7 +268,7 @@ def verify(db, repo, job):
         attempt = attempts.latest(shared, repo, job)
         collected = json.loads(attempt["result"]) if attempt is not None and attempt["result"] else {}
     reply = collected.get("reply") or {}
-    worker_passed = reply.get("STATUS", "").casefold() in {item.casefold() for item in successes}
+    worker_passed = worker_succeeded(reply.get("STATUS", ""), successes)
     info = details(db, job)
     common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     with claim.repository_lock(common) as directory:

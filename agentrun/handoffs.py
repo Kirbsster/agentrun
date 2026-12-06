@@ -73,8 +73,7 @@ def finish_attempt(repo, db, row, directory, file, stopped):
     report = json.loads(raw)
     if not isinstance(report, dict) or report.get("session_id") != external["session"]:
         raise ValueError("Return must match the recorded Claude session")
-    reply = adapters.reply_fields(report.get("reply"))
-    adapters.test_counts(reply["TESTS"])
+    adapters.reply_fields(report.get("reply"))
     if external["kind"] == "cloud":
         cloud_head(repo, job, report.get("head"), request)
     model = report.get("model")

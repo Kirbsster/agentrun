@@ -279,8 +279,7 @@ class WorkerContractTests(unittest.TestCase):
                     self.assertEqual(result["usage"], {"input_tokens": 3})
                     self.assertEqual(result["reply"]["STATUS"], "done")
                     self.assertIsNone(result["provider_error"])
-        with self.assertRaises(ValueError):
-            adapters.reply_fields(reply + "\nan unrelated fifth line")
+        self.assertEqual(adapters.reply_fields(reply + "\nan unrelated fifth line")["STATUS"], "done")
 
     def test_only_a_known_flake_can_pass_on_clean_reruns(self):
         command = {"id": "suite", "argv": ["test"], "rerun_argv": ["isolated"]}

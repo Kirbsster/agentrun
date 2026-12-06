@@ -8,6 +8,7 @@ from pathlib import Path
 from . import policy, processes
 
 REPLY_FIELDS = ("COMMITS|PR", "STATUS", "TESTS", "UNSURE")
+REPLY_FIELD_MAP = {field.casefold(): field for field in REPLY_FIELDS}
 SUITE = re.compile(r"([A-Za-z0-9_.-]+):?\s+(\d+) passed(?:\s+(\d+) failed)?(?:\s+(\d+) skipped)?")
 TOKEN_FIELDS = {
     "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
@@ -137,16 +138,55 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
     raise ValueError("Unknown worker provider")
 
 
+def _parse_reply_line(line):
+    text = line.strip()
+    if not text:
+        return None
+    text = re.sub(r"^[-*+]\s+", "", text)
+    raw_key, delim, value = text.partition(":")
+    if not delim:
+        return None
+    key = raw_key.strip()
+    openers = []
+    while True:
+        for marker in ("**", "__", "`"):
+            if key.startswith(marker) and key.endswith(marker) and len(key) > 2 * len(marker):
+                key = key[len(marker):-len(marker)].strip()
+                break
+            if key.startswith(marker):
+                openers.append(marker)
+                key = key[len(marker):].strip()
+                break
+        else:
+            break
+    canonical = REPLY_FIELD_MAP.get(key.casefold())
+    if canonical is None:
+        return None
+    for marker in reversed(openers):
+        if value.startswith(marker):
+            value = value[len(marker):]
+        elif value.rstrip().endswith(marker):
+            value = value.rstrip()[:-len(marker)]
+    return canonical, value.strip()
+
+
 def reply_fields(content):
-    lines = content.strip().splitlines() if isinstance(content, str) else []
-    if len(lines) != len(REPLY_FIELDS):
-        raise ValueError("Worker reply must contain four contract lines")
+    lines = content.splitlines() if isinstance(content, str) else []
+    found = {}
+    for line in lines:
+        parsed = _parse_reply_line(line)
+        if parsed is not None:
+            key, value = parsed
+            found[key] = value
+    missing = [key for key in REPLY_FIELDS if key not in found]
+    if missing:
+        raise ValueError(f"Worker reply must contain four contract lines; missing {', '.join(missing)}")
     out = {}
-    for key, line in zip(REPLY_FIELDS, lines):
-        actual, delim, value = line.partition(":")
-        if actual != key or not delim or not value.strip() or len(value) > 2000:
+    for key in REPLY_FIELDS:
+        value = found[key]
+        if not value or len(value) > 2000:
             raise ValueError(f"Invalid worker reply field {key}")
-        out[key] = value.strip()
+        out[key] = value
     return out
 
 
@@ -233,12 +273,17 @@ def collect(provider, directory):
             content = reply.read(8193)
     try:
         result["reply"] = reply_fields(content)
-        result["test_counts"] = test_counts(result["reply"]["TESTS"])
-        if result.get("permission_denials") and result["reply"]["STATUS"].casefold().startswith("blocked"):
-            result["provider_error"] = "permission_or_auth"
     except ValueError as error:
         result["reply"] = None
         result["reply_error"] = str(error)
+    else:
+        try:
+            result["test_counts"] = test_counts(result["reply"]["TESTS"])
+        except ValueError as error:
+            result["test_counts"] = None
+            result["test_counts_error"] = str(error)
+        if result.get("permission_denials") and result["reply"]["STATUS"].casefold().startswith("blocked"):
+            result["provider_error"] = "permission_or_auth"
     if agy_denied_commands:
         result["denied_commands"] = list(agy_denied_commands)
     if provider == "agy" and (result.get("permission_denials") or agy_denied_commands):
