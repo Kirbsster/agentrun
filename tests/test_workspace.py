@@ -4,6 +4,9 @@ import io
 import json
 import os
 import re
+import selectors
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -90,6 +93,43 @@ class WorkspaceTests(unittest.TestCase):
         config = json.loads(config_path.read_text(encoding="utf-8"))
         config["workspace"] = workspace_settings
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+    def test_serve_reports_bound_port_and_stops_on_lifetime_eof(self):
+        with contextlib.ExitStack() as stack:
+            ready_read, ready_write = os.pipe()
+            ready = stack.enter_context(os.fdopen(ready_read, "rb"))
+            ready_writer = stack.enter_context(os.fdopen(ready_write, "wb"))
+            lifetime_read, lifetime_write = os.pipe()
+            lifetime_reader = stack.enter_context(os.fdopen(lifetime_read, "rb"))
+            lifetime = stack.enter_context(os.fdopen(lifetime_write, "wb"))
+            child = subprocess.Popen(
+                [sys.executable, "-B", "-c",
+                 "import sys; from agentrun.workspace import serve; "
+                 "serve(sys.argv[1], 0, ready_fd=int(sys.argv[2]), lifetime_fd=int(sys.argv[3]))",
+                 str(self.repo), str(ready_write), str(lifetime_read)],
+                pass_fds=(ready_write, lifetime_read),
+                stdout=subprocess.DEVNULL,
+            )
+            try:
+                ready_writer.close()
+                lifetime_reader.close()
+                with selectors.PollSelector() as selector:
+                    selector.register(ready, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(timeout=5), "workspace did not signal readiness")
+                    message = ready.read1()
+                    self.assertRegex(message, rb"\Aready [1-9][0-9]*\n\Z")
+                    self.assertTrue(selector.select(timeout=5), "workspace did not close readiness pipe")
+                    self.assertEqual(ready.read1(), b"")
+                port = int(message.split()[1])
+                lifetime.write(b"still alive")
+                lifetime.flush()
+                self.assertEqual(self._get(port)[0], 200)
+                lifetime.close()
+                self.assertEqual(child.wait(timeout=5), 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
 
     def test_serve_reflects_live_project_changes_without_rebuild(self):
         port = self._start_server()

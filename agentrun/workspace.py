@@ -5,9 +5,11 @@ import html
 import json
 import os
 import re
+import selectors
 import tempfile
+import threading
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -845,7 +847,17 @@ def publish(repo, args):
         return built | {"changed": changed, "due": due, "previous": previous}
 
 
-def serve(repo, port):
+def serve(repo, port, *, ready_fd=None, lifetime_fd=None):
+    """Serve the live workspace, taking ownership of any supplied descriptors."""
+    with ExitStack() as stack:
+        ready = stack.enter_context(os.fdopen(ready_fd, "wb")) if ready_fd is not None else None
+        lifetime = None
+        if lifetime_fd is not None:
+            lifetime = stack.enter_context(os.fdopen(lifetime_fd, "rb", buffering=0))
+        _serve(repo, port, ready, lifetime)
+
+
+def _serve(repo, port, ready, lifetime):
     extra_hosts = read_settings(repo).get("allowed_hosts", [])
     if not isinstance(extra_hosts, list) or any(
         not isinstance(host, str) or not host for host in extra_hosts
@@ -880,7 +892,34 @@ def serve(repo, port):
 
     with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
         print(f"http://127.0.0.1:{server.server_port}/", flush=True)
+        if ready is not None:
+            with ready:
+                ready.write(f"ready {server.server_port}\n".encode("ascii"))
+
+        stopped = threading.Event()
+
+        def watch_lifetime():
+            with selectors.PollSelector() as selector:
+                selector.register(lifetime, selectors.EVENT_READ)
+                while not stopped.is_set():
+                    if selector.select(timeout=0.1) and not lifetime.read(4096):
+                        stopped.set()
+                        return
+
+        watcher = None
         try:
-            server.serve_forever()
+            if lifetime is None:
+                server.serve_forever()
+            else:
+                watcher = threading.Thread(target=watch_lifetime, daemon=True)
+                watcher.start()
+                # Wake periodically to observe EOF even when no requests arrive.
+                server.timeout = 0.1
+                while not stopped.is_set():
+                    server.handle_request()
         except KeyboardInterrupt:
             pass
+        finally:
+            stopped.set()
+            if watcher is not None and watcher.ident is not None:
+                watcher.join()
