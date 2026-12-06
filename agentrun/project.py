@@ -252,7 +252,7 @@ def brief(db, job_id, *, show=False):
         for key, label in (("may_touch", "May touch"), ("leave_alone", "Leave alone"), ("acceptance", "Acceptance checks")):
             output.extend(["", f"## {label}", *[f"- {item}" for item in spec[key]]])
         output.extend([
-            "", "Return at most four lines with these fields:",
+            "", "End your reply with these four field lines:",
             "COMMITS|PR: commit IDs, PR reference, or none",
             "STATUS: exactly one of done, complete, completed, success, passed, or ok when successful; otherwise state blocked or failed",
             "TESTS: suite N passed [M failed] [K skipped]; other-suite N passed, or none",

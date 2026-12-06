@@ -434,7 +434,7 @@ def payload(repo, db, row):
     if mode == "followup":
         brief = (
             "Continue the original job in this same session and worktree. Keep its scope, acceptance checks, "
-            "and restrictions. Return exactly the original four contract lines: COMMITS|PR, STATUS, TESTS, UNSURE.\n"
+            "and restrictions. End your reply with the four contract field lines: COMMITS|PR, STATUS, TESTS, UNSURE.\n"
             f"Manager's follow-up:\n{profile['note']}\n"
         )
     elif mode == "retry":
