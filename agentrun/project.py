@@ -46,9 +46,80 @@ def open_state(repo, *, create=False):
 
 
 def init(repo, name):
-    from . import policy
+    from . import policy, records
 
-    with closing(open_state(repo, create=True)) as db, db:
+    root = Path(repo).resolve()
+    directory = _state_directory(root)
+    with records.lock(directory / "init.lock"):
+        config = None if os.path.lexists(directory / "config.json") else policy.DEFAULT_PROJECT
+        return _init(root, name, config)
+
+
+def _state_directory(root):
+    directory = root / ".agentrun"
+    if directory.is_symlink():
+        raise ValueError("Project state directory must not be a symlink")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    return directory
+
+
+def _merge_config(defaults, explicit):
+    merged = defaults | explicit
+    for key in defaults.keys() & explicit.keys():
+        if isinstance(defaults[key], dict) and isinstance(explicit[key], dict):
+            merged[key] = _merge_config(defaults[key], explicit[key])
+    return merged
+
+
+def ensure_initialized(repo, name=None):
+    """Initialize a manager checkout once or return its existing project identity."""
+    from . import claim, policy, records
+
+    root = Path(repo).resolve()
+    root = Path(claim.git(root, "rev-parse", "--show-toplevel")).resolve()
+    git_dir, common_dir = claim.git(
+        root, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir",
+    ).splitlines()
+    if Path(git_dir).resolve() != Path(common_dir).resolve():
+        manager = claim.git(root, "worktree", "list", "--porcelain", "-z").split("\0", 1)[0]
+        raise ValueError(f"Cannot initialize a linked worktree. Use the manager checkout at {manager.removeprefix('worktree ')}.")
+
+    directory = _state_directory(root)
+    config_path = directory / "config.json"
+    state_path = directory / "state.sqlite3"
+    with records.lock(directory / "init.lock"):
+        if config_path.is_symlink():
+            raise ValueError("config.json must not be a symlink")
+        if os.path.lexists(state_path):
+            with closing(open_state(root)) as db:
+                table = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project'"
+                ).fetchone()
+                row = db.execute("SELECT name FROM project WHERE singleton = 1").fetchone() if table else None
+                if row is not None and config_path.is_file():
+                    return {"repo": str(root), "project": row["name"]}
+
+        existing = policy.read(config_path, {})
+        seed = _merge_config(policy.DEFAULT_PROJECT, policy.project_defaults())
+        if (root / "tests").is_dir() and (
+            any((root / marker).is_file() for marker in ("pyproject.toml", "setup.py", "setup.cfg"))
+            or any(path.is_file() for path in root.glob("*.py"))
+            or any(path.is_file() for path in (root / "tests").glob("*.py"))
+        ):
+            seed["verification_suggestion"] = {
+                "argv": ["python3", "-m", "unittest", "discover", "-s", "tests", "-v"],
+            }
+        config = seed | existing
+        for key in ("workspace", "workers", "routing"):
+            if isinstance(seed.get(key), dict) and isinstance(existing.get(key), dict):
+                config[key] = _merge_config(seed[key], existing[key])
+        return _init(root, root.name if name is None else name, config)
+
+
+def _init(root, name, config):
+    from . import workspace
+
+    with closing(open_state(root, create=True)) as db, db:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS project (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), name TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS jobs (
@@ -67,14 +138,9 @@ def init(repo, name):
             );
         """)
         db.execute("INSERT OR IGNORE INTO project VALUES (1, ?)", (name,))
-        config = Path(repo).resolve() / ".agentrun/config.json"
-        try:
-            with config.open("x", encoding="utf-8") as file:
-                json.dump(policy.DEFAULT_PROJECT, file, indent=2)
-                file.write("\n")
-        except FileExistsError:
-            pass
-        return {"repo": str(Path(repo).resolve()), "project": db.execute("SELECT name FROM project").fetchone()[0]}
+        if config is not None:
+            workspace.atomic(root / ".agentrun/config.json", json.dumps(config, indent=2, allow_nan=False) + "\n")
+        return {"repo": str(root), "project": db.execute("SELECT name FROM project").fetchone()[0]}
 
 
 def validate_job(spec):
