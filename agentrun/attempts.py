@@ -432,7 +432,11 @@ def payload(repo, db, row):
     brief = current["content"]
     mode = profile.get("mode", "dispatch")
     if mode == "followup":
-        brief += f"\nManager's follow-up for the current worktree and session:\n{profile['note']}\n"
+        brief = (
+            "Continue the original job in this same session and worktree. Keep its scope, acceptance checks, "
+            "and restrictions. Return exactly the original four contract lines: COMMITS|PR, STATUS, TESTS, UNSURE.\n"
+            f"Manager's follow-up:\n{profile['note']}\n"
+        )
     elif mode == "retry":
         brief += ("\nThis is a fresh session in the existing claim. Inspect all prior changes before editing.\n"
                   f"Manager's reason for retry:\n{profile['note']}\n")

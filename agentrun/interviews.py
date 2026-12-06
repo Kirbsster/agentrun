@@ -230,7 +230,9 @@ def run(repo, manifest, *, approved, override=None, model=None, new_models=False
                         if claim.returncode:
                             raise ValueError("Could not initialize interview fixture")
                     brief = task["prompt"] + ("\n\nReply on exactly four lines beginning COMMITS|PR:, STATUS:, TESTS:, UNSURE:. "
-                                               "Use 'none' or 'suite N passed' for TESTS. Do not publish or spawn agents.")
+                                               "For STATUS, use exactly done, complete, completed, success, passed, or ok when successful; "
+                                               "otherwise state blocked or failed. Use 'none' or 'suite N passed' for TESTS. "
+                                               "When running Python self-checks, use python3 -B. Do not publish or spawn agents.")
                     command = adapters.command(choice, work, folder, brief, task["kind"], profile | {"allow_git_metadata": False})
                     if provider != "claude" and profile.get("refresh_quota", True):
                         try:

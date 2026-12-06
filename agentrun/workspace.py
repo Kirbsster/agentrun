@@ -8,6 +8,7 @@ import re
 import tempfile
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -55,6 +56,18 @@ def state(repo, config):
 
     with closing(project.open_state(repo)) as db:
         status = project.status(db)
+        completion_dates = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'completions' AND type = 'table'").fetchone():
+            for row in db.execute("SELECT job, details FROM completions"):
+                details = json.loads(row["details"])
+                timestamp = details.get("merged_at") or details.get("accepted_at")
+                if isinstance(timestamp, str):
+                    try:
+                        recorded = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                        if recorded.tzinfo is not None:
+                            completion_dates[row["job"]] = recorded.astimezone(timezone.utc).date().isoformat()
+                    except ValueError:
+                        continue
         outstanding_feedback = feedback.items(db)
         verification = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'verification' AND type = 'table'").fetchone():
@@ -63,6 +76,7 @@ def state(repo, config):
     issues = []
     jobs = []
     milestone_counts = {}
+    milestone_dates = {}
     workers = attempts.workers(repo)
     latest = {}
     for event in workers:
@@ -75,8 +89,22 @@ def state(repo, config):
             key = job["id"]
             approved = public.get(key, {})
             approved = approved if isinstance(approved, dict) else {}
-            row = attempts.latest(shared, repo, key)
+            rows = list(shared.execute(
+                "SELECT created, finished, result, profile FROM attempts WHERE repo = ? AND job = ? "
+                "ORDER BY created, id", (str(repo), key),
+            ))
+            row = rows[-1] if rows else None
             result = json.loads(row["result"]) if row is not None and row["result"] else {}
+            measurements = []
+            for attempt in rows:
+                collected = json.loads(attempt["result"]) if attempt["result"] else {}
+                total = (collected.get("usage") or {}).get("total_tokens")
+                measurements.append({
+                    "mode": json.loads(attempt["profile"]).get("mode", "dispatch"),
+                    "reported_tokens": total,
+                    "elapsed_seconds": (max(0, attempt["finished"] - attempt["created"])
+                                        if attempt["finished"] is not None else None),
+                })
             selection = job["route"] or {}
             review = job.get("claim") or {}
             pr = (review.get("pr") or {}).get("url")
@@ -87,12 +115,17 @@ def state(repo, config):
                                                                "total": 0, "complete": 0})
                 count["total"] += 1
                 count["complete"] += job["state"] in ("merged", "accepted")
+                if job["state"] in ("merged", "accepted") and key in completion_dates:
+                    dates = milestone_dates.setdefault(milestone, {})
+                    day = completion_dates[key]
+                    dates[day] = dates.get(day, 0) + 1
             jobs.append({
                 "id": key, "title": label(approved.get("title"), key),
                 "summary": label(approved.get("summary")),
                 "state": job["state"], "pr": pr, "provider": selection.get("provider"),
                 "model": selection.get("model"), "depends_on": job["spec"]["depends_on"],
                 "usage": result.get("usage"), "attempt_state": (latest.get(key) or {}).get("state"),
+                "attempt_measurements": measurements,
             })
             if job["state"] in ("failed", "claiming") or (latest.get(key) or {}).get("state") in (
                 "cancelled", "timed_out", "interrupted", "launch_failed",
@@ -133,6 +166,14 @@ def state(repo, config):
         if project.JOB_ID.fullmatch(key) and isinstance(design, dict) and design.get("approved") is True:
             output_designs.append({"id": f"design-{key}", "title": label(design.get("title"), key),
                                    "summary": label(design.get("summary"), limit=1000)})
+    for key, count in milestone_counts.items():
+        dates = milestone_dates.get(key, {})
+        count["undated_completions"] = count["complete"] - sum(dates.values())
+        remaining = count["total"]
+        count["burndown"] = []
+        for day, completed in sorted(dates.items()):
+            remaining -= completed
+            count["burndown"].append({"date": day, "remaining": remaining})
     return {
         "title": label(config.get("title"), "Agent Runner"), "jobs": jobs, "workers": active,
         "issues": issues, "quota": quota_rows, "designs": output_designs,
@@ -153,6 +194,18 @@ def snapshot(repo):
 
 def render(data):
     escape = html.escape
+    def attempt_chart(attempts, key, heading, format_value):
+        maximum = max((attempt[key] for attempt in attempts if attempt[key] is not None), default=0) or 1
+        bars = []
+        for index, attempt in enumerate(attempts, 1):
+            value = attempt[key]
+            name = escape(f"Attempt {index} · {attempt['mode']}")
+            meter = (f'<meter min="0" max="{maximum}" value="{value}" aria-label="{name}"></meter>'
+                     if value is not None else "")
+            caption = format_value(value) if value is not None else "Unknown"
+            bars.append(f"<li>{name} · {caption} {meter}</li>")
+        return f"<h4>{heading}</h4><ul>{''.join(bars)}</ul>"
+
     cards = []
     for job in data["jobs"]:
         pr = f'<a href="{escape(job["pr"])}">Pull request</a>' if job["pr"] else ""
@@ -161,17 +214,37 @@ def render(data):
         provider = escape(" / ".join(str(job[key]) for key in ("provider", "model") if job[key]))
         tokens = job["usage"]
         usage = " · ".join(f"{name.replace('_', ' ')} {value}" for name, value in sorted(tokens.items())) if tokens else "Token usage unknown"
+        history = job.get("attempt_measurements", [])
+        charts = ""
+        if history:
+            charts = (
+                attempt_chart(history, "reported_tokens", "Provider-reported tokens", lambda value: f"{value:,}")
+                + "<p>Follow-up totals can include earlier turns in the same session.</p>"
+                + attempt_chart(history, "elapsed_seconds", "Elapsed time", lambda value: f"{value:,.1f} s")
+            )
         cards.append(
             f'<details id="job-{escape(job["id"])}"><summary>{escape(job["title"])}'
             f'<small>{escape(job["state"] + activity + dependencies)}</small></summary>'
-            f'<p>{escape(job["summary"])}</p><p>{provider}</p><p>{escape(usage)}</p>{pr}</details>'
+            f'<p>{escape(job["summary"])}</p><p>{provider}</p><p>{escape(usage)}</p>{pr}{charts}</details>'
         )
     def items(values):
         return "<ul>" + "".join(f"<li>{value}</li>" for value in values) + "</ul>" if values else "<p>None</p>"
     workers = items([escape(f"{job} · {item['provider']} · {item['state']}") for job, item in data["workers"].items()])
     issues = "".join(f'<p id="{escape(issue["id"])}">{escape(issue["job"])} · '
                      f'{escape(issue["attempt_state"] or issue["state"])}</p>' for issue in data["issues"])
-    milestone = items([escape(f"{item['title']} · {item['complete']} / {item['total']}") for item in data["milestones"]])
+    milestone_rows = []
+    for item in data["milestones"]:
+        title = escape(f"{item['title']} · {item['complete']} / {item['total']}")
+        points = item.get("burndown", [])
+        undated = item.get("undated_completions", 0)
+        if points or undated:
+            history = [escape(f"{point['date']} · {point['remaining']} remaining after dated completions")
+                       for point in points]
+            if undated:
+                history.append(f"{undated} completions have no recorded date")
+            title = f"<details><summary>{title}</summary>{items(history)}</details>"
+        milestone_rows.append(title)
+    milestone = items(milestone_rows)
     quotas = []
     for provider, windows in data["quota"].items():
         for window in windows:

@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import attempts, claim, policy, project, verify
@@ -181,7 +182,8 @@ def finalize(db, repo, job, *, report_only):
         else:
             if report_only:
                 verify.require_current(db, repo, directory, job, info)
-                result = {"job": job, "state": state, "artifact": accepted_artifact(repo, job)}
+                result = {"job": job, "state": state, "artifact": accepted_artifact(repo, job),
+                          "accepted_at": datetime.now(timezone.utc).isoformat()}
             else:
                 _, record = registry(repo, directory, job)
                 pr = pr_view(repo, record)

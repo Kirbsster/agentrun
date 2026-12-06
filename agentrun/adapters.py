@@ -84,10 +84,20 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
                 permissions["allow"] = [f"read_file({snapshot})"]
                 permissions["deny"].extend((f"write_file({snapshot})", f"read_file({snapshot}/.git)"))
             settings = ["--settings", json.dumps({"permissions": permissions})]
+        else:
+            allows = profile.get("allowed_tools", [])
+            if not isinstance(allows, list) or any(
+                not isinstance(rule, str) or not re.fullmatch(r"command\([^\r\n\x00]+\)", rule)
+                for rule in allows
+            ):
+                raise ValueError("Antigravity allowed_tools must be a list of command(...) rules")
+            if allows:
+                settings = ["--settings", json.dumps({"permissions": {"allow": allows}})]
         return [
             "agy", "--sandbox", "--mode", "accept-edits",
             "--disable-slash-commands", "--model", model, "--effort", effort,
             "--output-format", "stream-json", *settings,
+            *(["--dangerously-skip-permissions"] if not report else []),
             *(["--conversation", session] if session is not None else []), "-p", content,
         ]
     if provider == "claude":
@@ -158,6 +168,7 @@ def test_counts(content):
 def collect(provider, directory):
     result = {"session_id": None, "model": None, "usage": None, "provider_error": None}
     content = None
+    agy_denied_commands = {}
     directory = Path(directory)
     output = directory / "stdout.jsonl"
     if output.is_file():
@@ -177,14 +188,29 @@ def collect(provider, directory):
                         result["usage"] = tokens(event.get("usage"))
                     if name in ("turn.failed", "error"):
                         result["provider_error"] = classify(event.get("error") or event.get("message"))
-                elif provider == "agy" and name in ("init", "result"):
+                elif provider == "agy" and name in ("init", "result", "step_update"):
                     data = event.get(name)
                     data = data if isinstance(data, dict) else event
+                    if name == "step_update":
+                        command_line = agy_denied_command(data)
+                        if command_line is not None:
+                            agy_denied_commands.setdefault(command_line, None)
+                        continue
                     result["session_id"] = data.get("conversation_id") or result["session_id"]
                     result["model"] = data.get("model") or result["model"]
                     if name == "result":
                         content = data.get("response")
                         result["usage"] = tokens(data.get("usage"))
+                        denials = data.get("denied_actions")
+                        if isinstance(denials, list):
+                            denied_tools = set()
+                            for denial in denials:
+                                if isinstance(denial, dict):
+                                    label = denial.get("display_name") or denial.get("action")
+                                    if session_identifier(label):
+                                        denied_tools.add(label)
+                            if denied_tools:
+                                result["permission_denials"] = sorted(denied_tools)
                         if data.get("status") != "SUCCESS":
                             result["provider_error"] = classify(data.get("error"))
                 elif provider == "claude":
@@ -213,10 +239,34 @@ def collect(provider, directory):
     except ValueError as error:
         result["reply"] = None
         result["reply_error"] = str(error)
+    if agy_denied_commands:
+        result["denied_commands"] = list(agy_denied_commands)
+    if provider == "agy" and (result.get("permission_denials") or agy_denied_commands):
+        reply = result["reply"]
+        incomplete = reply is None or reply["STATUS"].casefold().startswith(("blocked", "incomplete", "failed"))
+        failure = result["provider_error"]
+        if failure == "provider_error" or (failure is None and incomplete):
+            result["provider_error"] = "permission_or_auth"
     for key in ("session_id", "model"):
         if not session_identifier(result[key]):
             result[key] = None
     return result
+
+
+def agy_denied_command(step):
+    if step.get("state") != "ERROR" or step.get("tool_name") != "run_command":
+        return None
+    tool = step.get("tool_info")
+    if not isinstance(tool, dict):
+        return None
+    error, parameters = tool.get("error"), tool.get("parameters")
+    if not isinstance(error, dict) or not isinstance(parameters, dict):
+        return None
+    message = error.get("message")
+    if not isinstance(message, str) or not re.search(r"permission (?:check failed|denied)|denied permission", message, re.I):
+        return None
+    line = parameters.get("CommandLine")
+    return line if isinstance(line, str) and 0 < len(line) <= 8000 and "\0" not in line else None
 
 
 def tokens(value):

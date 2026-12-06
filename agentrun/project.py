@@ -83,6 +83,19 @@ def validate_job(spec):
         raise ValueError("type must be code, design, investigation or review")
 
     normalized = dict(spec)
+    if "orchestration_strategies" in spec:
+        strategies = spec["orchestration_strategies"]
+        if (spec["type"] != "design" or not isinstance(strategies, list) or len(strategies) < 2
+                or any(not isinstance(item, str) or not item.strip() for item in strategies)
+                or len({item.strip().casefold() for item in strategies}) != len(strategies)):
+            raise ValueError("orchestration_strategies requires a design job with at least two distinct strategies")
+    design_pass = spec.get("design_pass", False)
+    if type(design_pass) is not bool or (design_pass and spec["type"] != "code"):
+        raise ValueError("design_pass must be a boolean and may only be enabled for code jobs")
+    if "design_answers" in spec and (
+        not design_pass or not isinstance(spec["design_answers"], str) or not spec["design_answers"].strip()
+    ):
+        raise ValueError("design_answers must be nonempty text for a code job with design_pass enabled")
     for key in LIST_FIELDS:
         values = spec.get(key, [])
         if not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values):
@@ -201,6 +214,13 @@ def brief(db, job_id, *, show=False):
             raise ValueError("Job must have an explicit route and be planned or briefed")
         spec = json.loads(row["spec"])
         selection = json.loads(row["route"])
+        if spec.get("design_pass"):
+            dependencies = [get_job(db, key) for key in spec["depends_on"]]
+            designs = [item for item in dependencies if json.loads(item["spec"])["type"] == "design"]
+            if not designs or any(item["state"] != "accepted" for item in designs):
+                raise ValueError("Accept the build's design job dependencies before briefing it")
+            if not spec.get("design_answers"):
+                raise ValueError("Record the human's design answers in design_answers before briefing the build")
         docs = ", ".join(spec["docs"]) or "(none specified)"
         output = [
             f"# {job_id} · {spec['title']}",
@@ -216,14 +236,28 @@ def brief(db, job_id, *, show=False):
             output.append("Required tools: " + ", ".join(spec["required_tools"]))
         if spec["type"] != "code":
             output.append("Report-only job. Produce the requested report without modifying the target repository.")
+        if spec["type"] == "design":
+            output.append("In report.md, describe the options, tradeoffs, recommendation, and questions still open for the human.")
+        if spec.get("orchestration_strategies"):
+            output.extend([
+                "", "## Orchestration strategy interview",
+                "Compare each strategy against the same job scope and acceptance checks.",
+                "For each, describe ownership, handoffs, parallelism, verification, recovery, and expected time and token use.",
+                "Label estimates and state what evidence would change the recommendation.",
+                "Return a comparison and a proposed pilot in report.md. Do not execute the strategies.",
+                *[f"- {item}" for item in spec["orchestration_strategies"]],
+            ])
+        if spec.get("design_pass"):
+            output.extend(["", "## Human design answers (verbatim)", spec["design_answers"]])
         for key, label in (("may_touch", "May touch"), ("leave_alone", "Leave alone"), ("acceptance", "Acceptance checks")):
             output.extend(["", f"## {label}", *[f"- {item}" for item in spec[key]]])
         output.extend([
             "", "Return at most four lines with these fields:",
             "COMMITS|PR: commit IDs, PR reference, or none",
-            "STATUS: outcome",
+            "STATUS: exactly one of done, complete, completed, success, passed, or ok when successful; otherwise state blocked or failed",
             "TESTS: suite N passed [M failed] [K skipped]; other-suite N passed, or none",
             "UNSURE: unresolved issues or none",
+            "When running Python self-checks, use python3 -B to avoid leaving bytecode caches in the worktree.",
         ])
         content = "\n".join(output) + "\n"
         digest = hashlib.sha256(content.encode()).hexdigest()

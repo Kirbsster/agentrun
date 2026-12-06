@@ -73,6 +73,20 @@ An approved retry on a fresh branch passed the worker-commit and readiness check
 
 ## Antigravity report pilot and Codex host check
 
-Antigravity 1.5.25 completed an approved report-only job in the scratch project using `gemini-4-neon-low`. Its scoped session read the detached snapshot and wrote a report without a terminal command. Agent Runner collected the structured reply and token usage, passed independent checks of the report, verified the source was clean, accepted the versioned artifact, and removed the worktree. The native Gemini bucket admitted the job while the separate third-party weekly bucket was exhausted. Linked-worktree code commits remain unverified for Antigravity. [Antigravity permission rules](https://antigravity.google/docs/permissions/?tab=cli)
+Antigravity 1.5.25 completed an approved report-only job in the scratch project using `gemini-4-neon-low`. Its scoped session read the detached snapshot and wrote a report without a terminal command. Agent Runner collected the structured reply and token usage, passed independent checks of the report, verified the source was clean, accepted the versioned artifact, and removed the worktree. The native Gemini bucket admitted the job while the separate third-party weekly bucket was exhausted. A later full-auto linked-worktree code pilot also passed, as detailed below. [Antigravity permission rules](https://antigravity.google/docs/permissions/?tab=cli)
 
 Codex CLI 0.174.0 returned both quota windows in the scratch project. Its protected `/bin/true` preflight failed with Bubblewrap's loopback `RTM_NEWADDR` permission error. The installed legacy Landlock feature also failed because this build requires Bubblewrap to isolate app-server sockets. An isolated user/network namespace probe was denied at UID mapping. Agent Runner now checks protected startup before spending a Codex worker turn. The scratch Codex profile remains configured for quota reads, with worker execution pending a compatible host.
+
+The first Antigravity code attempt wrote the requested file, then headless `accept-edits` denied
+its self-test command and the worker stopped before Git. Although the stream ended with transport
+status `SUCCESS`, its result contained a denied action and an empty reply. Agent Runner now
+classifies this as a permission failure and preserves the denied command from the step event.
+
+A retry with `--dangerously-skip-permissions` and `--sandbox` completed the self-check, ran
+`git add` and `git commit` separately, and committed only the scoped file. The first verify
+reported a failure because the worker used a free-form `STATUS` sentence instead of a success
+token accepted by the verifier. A reply-only follow-up used `STATUS: done`; independent tests,
+scope and clean-worktree checks then passed, and the human merged the PR. The brief now names
+the accepted success tokens. It also asks Python self-checks to use `python3 -B` so they do not
+leave bytecode caches in the worktree. Full-auto approves every tool permission, while the CLI's
+terminal sandbox remains enabled. Use this profile only for trusted work in disposable worktrees.
