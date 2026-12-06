@@ -16,3 +16,6 @@ agentrun = "agentrun.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["agentrun*"]
+
+[tool.setuptools.package-data]
+agentrun = ["manager_instructions.md"]
