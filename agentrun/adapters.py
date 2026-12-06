@@ -63,19 +63,71 @@ def version(provider, cwd):
     return match.group().decode() if result.returncode == 0 and match else None
 
 
-def command(route, worktree, directory, content, worker_kind, profile, common=None, *, session=None, source_root=None):
+CODEX_WORKTREE_GIT_PROFILE = "agentrun_worktree_git"
+
+
+def _toml_string(value):
+    if not isinstance(value, str) or "\0" in value:
+        raise ValueError("TOML string value cannot contain NUL bytes")
+    special = {"\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r"}
+    escaped = []
+    for char in value:
+        if char in special:
+            escaped.append(special[char])
+        elif ord(char) < 0x20 or ord(char) == 0x7F:
+            escaped.append(f"\\u{ord(char):04x}")
+        else:
+            escaped.append(char)
+    return f'"{"".join(escaped)}"'
+
+
+def codex_git_metadata_dirs(worktree, *, git_dir=None, common=None):
+    resolved = []
+    for provided, flag in ((git_dir, "--git-dir"), (common, "--git-common-dir")):
+        if provided is None:
+            completed = processes.run(
+                ["git", "rev-parse", "--path-format=absolute", flag],
+                cwd=worktree, timeout=10,
+            )
+            if completed.returncode:
+                raise ValueError(f"Could not resolve worktree {flag} for Codex permissions")
+            path = completed.stdout.decode().strip()
+        else:
+            path = str(provided)
+        if not path or "\0" in path or not Path(path).is_absolute():
+            raise ValueError(f"Codex Git metadata path must be an absolute path: {flag}")
+        if path not in resolved:
+            resolved.append(path)
+    return tuple(resolved)
+
+
+def codex_worktree_permission_overrides(worktree, *, git_dir=None, common=None):
+    paths = codex_git_metadata_dirs(worktree, git_dir=git_dir, common=common)
+    rules = ", ".join(f'{_toml_string(path)} = "write"' for path in paths)
+    profile = CODEX_WORKTREE_GIT_PROFILE
+    return [
+        "-c", f"default_permissions={_toml_string(profile)}",
+        "-c", f"permissions.{profile}.extends={_toml_string(':workspace')}",
+        "-c", f"permissions.{profile}.filesystem={{{rules}}}",
+    ]
+
+
+def command(route, worktree, directory, content, worker_kind, profile, common=None, *, session=None, source_root=None, git_dir=None):
     if session is not None and not session_identifier(session):
         raise ValueError("Invalid provider session identifier")
     provider, model, effort = (route[key] for key in ("provider", "model", "effort"))
     report = worker_kind != "code"
     if provider == "codex":
+        allow_git = profile.get("allow_git_metadata") is True and not report
+        sandbox_args = (
+            codex_worktree_permission_overrides(worktree, git_dir=git_dir, common=common)
+            if allow_git else ("-s", "workspace-write")
+        )
         args = [
-            "codex", "-a", "never", "exec", "--ignore-user-config", "-C", str(worktree), "-s",
-            "workspace-write", "-m", model, "-c",
+            "codex", "-a", "never", "exec", "--ignore-user-config", "-C", str(worktree),
+            *sandbox_args, "-m", model, "-c",
             f'model_reasoning_effort="{effort}"', "--json", "-o", str(directory / "reply.txt"),
         ]
-        if profile.get("allow_git_metadata") is True and not report:
-            args.extend(("--add-dir", str(common)))
         if report:
             args.append("--skip-git-repo-check")
         if session is not None:

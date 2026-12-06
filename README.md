@@ -215,9 +215,15 @@ Supported provider names are `claude`, `agy`, and `codex`.
   Antigravity passed a live linked-worktree code pilot in full-auto permission mode with the
   terminal sandbox enabled. Full-auto approves every tool permission, so use it only for trusted
   work in disposable worktrees.
-- Codex's Linux sandbox fails to start on the probed host because of a Bubblewrap restriction.
-  Dispatch checks protected startup before launching a worker. `allow_git_metadata` for Codex is an explicit
-  human-approved worker setting and grants access to the common Git directory.
+- Dispatch checks Codex sandbox startup before launching a worker. For Codex code jobs with
+  `workers.codex.allow_git_metadata: true`, Agent Runner resolves both the linked worktree's Git
+  directory (`--git-dir`) and shared Git directory (`--git-common-dir`) and passes a named Codex
+  permissions profile extending `:workspace` via `-c` overrides on dispatch and resume, granting
+  write access to both paths inside the sandbox while keeping `--ignore-user-config`. Codex report
+  jobs, code jobs without `allow_git_metadata`, and interviews keep the default `workspace-write`
+  sandbox with no Git directory grants. Verify linked-worktree commits in the real Codex sandbox
+  without starting a model turn with
+  `AGENTRUN_LIVE_CODEX_SANDBOX=1 python3 -B -m unittest discover -s tests -p test_codex_sandbox.py -v`.
 - A live private GitHub scratch pilot confirmed empty-commit draft creation, PR readiness,
   human merge observation, and worktree cleanup. Private Artifact publication still requires
   confirmation in the manager session.

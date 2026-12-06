@@ -426,7 +426,8 @@ def payload(repo, db, row):
     worktree, head = checked_worktree(repo, details)
     if head != profile.get("start_head", details["head"]):
         raise ValueError("Worker worktree has changed since this attempt was reserved")
-    common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    git_dir = claim.git(worktree, "rev-parse", "--path-format=absolute", "--git-dir")
+    common = claim.git(worktree, "rev-parse", "--path-format=absolute", "--git-common-dir")
     directory = private_directory(repo, row["id"])
     cwd = worktree
     brief = current["content"]
@@ -482,7 +483,7 @@ def payload(repo, db, row):
             brief += f"Use this working directory: {cwd}. For code jobs commit locally and do not publish.\n"
     args = adapters.command(json.loads(row["route"]), cwd, directory,
                             brief, spec["type"], profile, common, session=profile.get("session"),
-                            source_root=worktree)
+                            source_root=worktree, git_dir=git_dir)
     with (directory / "brief.md").open("x", encoding="utf-8") as file:
         file.write(brief)
     return cwd, args

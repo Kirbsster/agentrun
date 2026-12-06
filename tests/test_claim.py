@@ -95,7 +95,7 @@ if '# SLOW ' in args[-1]:
 file = pathlib.Path('src/b.py' if '# RIGHT ' in args[-1] else 'src/a.py')
 if pathlib.Path.cwd().name == 'artifacts':
     pathlib.Path('report.md').write_text('# Investigation\\nUseful result.\\n')
-elif '-s' in args and args[args.index('-s') + 1] == 'workspace-write':
+elif ('-s' in args and args[args.index('-s') + 1] == 'workspace-write') or any(arg.startswith('default_permissions=') for arg in args):
     file.parent.mkdir(exist_ok=True)
     file.write_text('value = 42\\n')
     if subprocess.check_output(['git', 'status', '--porcelain']):
