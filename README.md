@@ -167,6 +167,11 @@ agentrun ready A1
 agentrun merged A1
 ```
 
+After GitHub confirms the merge, `agentrun merged JOB` safely removes the runner-owned
+worktree, including ignored and configured generated files, and the local and origin
+branches at their recorded heads. It reports preserved items with reasons and retries
+only unfinished cleanup when run again.
+
 If a saved reply failed collection and a parser change addresses the failure, use
 `agentrun collect A1 --reparse` to process the same output and retain the earlier result.
 

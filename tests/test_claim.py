@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -55,9 +56,10 @@ elif args[:2] == ["pr", "create"]:
     sys.exit(1)
 elif args[:2] in (["pr", "view"], ["pr", "edit"], ["pr", "ready"]):
     branch, pr = next((branch, row) for branch, row in prs.items() if row["number"] == int(args[2]))
-    if args[1] == "view":
+    if args[1] == "view" and pr["state"] == "OPEN":
         remote = os.environ["FAKE_REPO"]
         pr["headRefOid"] = subprocess.check_output(["git", "-C", remote, "rev-parse", "refs/heads/" + branch], text=True).strip()
+    if args[1] == "view":
         print(json.dumps(pr))
     if args[1] == "edit":
         pr["body"] = pathlib.Path(args[args.index("--body-file") + 1]).read_text()
@@ -105,7 +107,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         fake_codex.chmod(0o700)
         self.env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                         FAKE_PR_FILE=str(self.pull_requests), FAKE_REPO=str(self.origin),
-                        XDG_STATE_HOME=str(root / "global"))
+                        XDG_STATE_HOME=str(root / "global"), PYTHONDONTWRITEBYTECODE="1")
         self.git("init", "-q", "--bare", str(self.origin))
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Claim Test")
@@ -246,7 +248,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         claimed = self.cli("status", "--repo", str(self.repo))["jobs"][0]["claim"]
         done = self.cli("merged", *args)
         self.assertEqual(done["state"], "merged")
-        self.assertIsNone(done["cleanup"])
+        self.assertEqual(done["cleanup"], self.removed_cleanup())
         self.assertFalse(Path(claimed["worktree"]).exists())
         page = self.cli("workspace", "--repo", str(self.repo), "build")
         html = Path(page["file"]).read_text()
@@ -257,6 +259,199 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         (self.repo / ".agentrun/config.json").write_text(json.dumps({"workers": {"codex": {
             "subscription_only": True, "refresh_quota": False,
         }}}))
+
+    def ready_for_cleanup(self, *, generated=()):
+        args = ("--repo", str(self.repo), "CLEAN")
+        (self.repo / ".gitignore").write_text("__pycache__/\n")
+        self.git("add", ".gitignore")
+        self.git("commit", "-qm", "Ignore Python caches")
+        self.git("push", "-q", "origin", "main")
+        self.configure_test_workers()
+        config_path = self.repo / ".agentrun/config.json"
+        config = json.loads(config_path.read_text())
+        config["verification"] = {"profiles": {"standard": []}, "allow_empty": True,
+                                  "generated": list(generated)}
+        config_path.write_text(json.dumps(config))
+        self.brief("CLEAN", scope=["src/a.py"])
+        self.cli("claim", *args, code=1)
+        owned = self.cli("claim", *args)
+        self.cli("dispatch", *args, "--override-quota", "Fixture")
+        self.cli("wait", *args, "--timeout", "10")
+        self.cli("collect", *args)
+        report = self.cli("verify", *args)
+        self.assertEqual(report["status"], "pass", report)
+        ready = self.cli("ready", *args)
+        prs = json.loads(self.pull_requests.read_text())
+        prs[owned["branch"]] |= {"state": "MERGED", "mergedAt": "2026-12-05T20:00:00Z"}
+        self.pull_requests.write_text(json.dumps(prs))
+        return args, Path(owned["worktree"]), f"refs/heads/{owned['branch']}", ready["head"]
+
+    def removed_cleanup(self):
+        return {part: {"status": "removed"} for part in ("worktree", "local_branch", "remote_branch")}
+
+    def assert_branch_absent(self, ref, cwd):
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", ref, cwd=cwd), "")
+
+    def test_merge_removes_ignored_cache_while_verification_still_rejects_it(self):
+        args, worktree, ref, _ = self.ready_for_cleanup()
+        cache = worktree / "agentrun/__pycache__"
+        cache.mkdir(parents=True)
+        (cache / "module.pyc").touch()
+        self.assertFalse(verify.clean(worktree))
+        self.assertTrue(verify.clean(worktree, ["*__pycache__*"]))
+        self.assertEqual(self.cli("merged", *args)["cleanup"], self.removed_cleanup())
+        self.assertFalse(worktree.exists())
+        self.assert_branch_absent(ref, self.repo)
+        self.assert_branch_absent(ref, self.origin)
+
+    def test_merge_removes_untracked_generated_file(self):
+        args, worktree, ref, _ = self.ready_for_cleanup(generated=["*.generated"])
+        (worktree / "output\n[1].generated").write_text("generated")
+        self.assertEqual(self.cli("merged", *args)["cleanup"], self.removed_cleanup())
+        self.assertFalse(worktree.exists())
+        self.assert_branch_absent(ref, self.repo)
+        self.assert_branch_absent(ref, self.origin)
+
+    def test_merge_preserves_unstaged_staged_and_untracked_changes(self):
+        args, worktree, ref, head = self.ready_for_cleanup(generated=["*.generated"])
+        tracked = worktree / "src/a.py"
+        tracked.write_text("manual change\n")
+        disposable = worktree / "output.generated"
+        disposable.touch()
+        for staged in (False, True):
+            if staged:
+                self.git("add", "src/a.py", cwd=worktree)
+            result = self.cli("merged", *args)
+            self.assertEqual(result["state"], "merged")
+            self.assertEqual(result["cleanup"]["worktree"]["status"], "preserved")
+            self.assertIn("tracked", result["cleanup"]["worktree"]["reason"])
+            self.assertEqual(result["cleanup"]["local_branch"]["status"], "preserved")
+            self.assertEqual(self.git("rev-parse", ref), head)
+            self.assertEqual(tracked.read_text(), "manual change\n")
+            self.assertTrue(disposable.exists())
+        self.git("restore", "--staged", "--worktree", "src/a.py", cwd=worktree)
+        manual = worktree / "notes"
+        manual.touch()
+        cleanup = self.cli("merged", *args)["cleanup"]
+        self.assertEqual(cleanup["worktree"]["status"], "preserved")
+        self.assertIn("untracked file", cleanup["worktree"]["reason"])
+        self.assertEqual(cleanup["local_branch"]["status"], "preserved")
+        self.assertEqual(self.git("rev-parse", ref), head)
+        self.assertTrue(manual.exists())
+        self.assertTrue(disposable.exists())
+
+    def test_merge_preserves_worktree_with_moved_head_wrong_branch_or_symlink(self):
+        args, worktree, ref, head = self.ready_for_cleanup()
+        self.git("commit", "--allow-empty", "-qm", "Local follow-up", cwd=worktree)
+        cleanup = self.cli("merged", *args)["cleanup"]
+        self.assertEqual(cleanup["worktree"]["status"], "preserved")
+        self.assertIn("HEAD", cleanup["worktree"]["reason"])
+        self.assertNotEqual(self.git("rev-parse", ref), head)
+        self.git("switch", "-qc", "manual", head, cwd=worktree)
+        cleanup = self.cli("merged", *args)["cleanup"]
+        self.assertEqual(cleanup["worktree"]["status"], "preserved")
+        self.assertIn("runner-owned branch", cleanup["worktree"]["reason"])
+        real_path = worktree.with_name("manual-worktree")
+        worktree.rename(real_path)
+        worktree.symlink_to(real_path, target_is_directory=True)
+        cleanup = self.cli("merged", *args)["cleanup"]
+        self.assertEqual(cleanup["worktree"]["status"], "preserved")
+        self.assertIn("symlink", cleanup["worktree"]["reason"])
+        self.assertTrue((real_path / "src/a.py").is_file())
+
+    def test_merge_preserves_moved_branches_after_worktree_is_gone(self):
+        args, worktree, ref, _ = self.ready_for_cleanup()
+        self.git("worktree", "remove", str(worktree))
+        moved = self.git("rev-parse", "main")
+        self.git("update-ref", ref, moved)
+        self.git("push", "--quiet", "--force", "origin", ref)
+        cleanup = self.cli("merged", *args)["cleanup"]
+        self.assertEqual(cleanup["worktree"], {"status": "absent"})
+        for part in ("local_branch", "remote_branch"):
+            self.assertEqual(cleanup[part]["status"], "preserved")
+            self.assertIn("differs", cleanup[part]["reason"])
+        self.assertEqual(self.git("rev-parse", ref), moved)
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.origin), moved)
+        self.git("push", "--quiet", "origin", "--delete", ref)
+        self.assertEqual(self.cli("merged", *args)["cleanup"]["remote_branch"], {"status": "absent"})
+
+    def test_merge_lease_preserves_remote_ref_updated_before_push(self):
+        args, worktree, ref, head = self.ready_for_cleanup()
+        git = shutil.which("git", path=self.env["PATH"])
+        moved = self.git("rev-parse", "main")
+        wrapper = self.repo.parent / "bin/git"
+        wrapper.write_text(f"#!{sys.executable}\n" + f"""
+import os
+import subprocess
+import sys
+
+git = {git!r}
+args = sys.argv[1:]
+if args[0] == "push" and "--delete" in args:
+    subprocess.run([git, "-C", {str(self.origin)!r}, "update-ref", {ref!r}, {moved!r}, {head!r}], check=True)
+os.execv(git, [git, *args])
+""")
+        wrapper.chmod(0o700)
+        result = self.cli("merged", *args)
+        self.assertEqual(result["state"], "merged")
+        self.assertEqual(result["cleanup"]["remote_branch"],
+                         {"status": "preserved", "reason": "Remote branch changed during deletion"})
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.origin), moved)
+        wrapper.unlink()
+        self.git("update-ref", ref, head, cwd=self.origin)
+        self.git("worktree", "add", "-qb", ref.removeprefix("refs/heads/"), str(worktree), head)
+        self.assertEqual(self.cli("merged", *args)["cleanup"], self.removed_cleanup())
+        self.assertTrue(worktree.exists())
+        self.assertEqual(self.git("rev-parse", ref), head)
+        self.assert_branch_absent(ref, self.origin)
+
+    def test_legacy_completion_preserves_remote_without_original_origin_identity(self):
+        args, worktree, ref, head = self.ready_for_cleanup()
+        common = Path(self.git("rev-parse", "--path-format=absolute", "--git-common-dir"))
+        for registry in (common / "agentrun-claims").glob("*.json"):
+            registry.unlink()
+        completion = {"job": "CLEAN", "state": "merged", "merged_at": "2026-12-05T20:00:00Z",
+                      "pr": {"number": 1, "url": "https://github.com/example/project/pull/1"},
+                      "cleanup": "preserved because its identity or clean state could not be confirmed"}
+        with sqlite3.connect(self.repo / ".agentrun/state.sqlite3") as db:
+            db.execute("CREATE TABLE completions (job TEXT PRIMARY KEY, details TEXT NOT NULL)")
+            db.execute("INSERT INTO completions VALUES (?, ?)", ("CLEAN", json.dumps(completion)))
+            db.execute("UPDATE jobs SET state = 'merged' WHERE id = 'CLEAN'")
+        result = self.cli("merged", *args)
+        self.assertEqual(result["merged_at"], completion["merged_at"])
+        self.assertEqual(result["cleanup"]["worktree"], {"status": "removed"})
+        self.assertEqual(result["cleanup"]["local_branch"], {"status": "removed"})
+        self.assertEqual(result["cleanup"]["remote_branch"]["status"], "preserved")
+        self.assertIn("identity", result["cleanup"]["remote_branch"]["reason"])
+        self.assertFalse(worktree.exists())
+        self.assert_branch_absent(ref, self.repo)
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.origin), head)
+
+    def test_merge_retries_only_unfinished_parts_and_returns_cached_cleanup(self):
+        args, worktree, ref, head = self.ready_for_cleanup()
+        note = worktree / "notes"
+        note.touch()
+        first = self.cli("merged", *args)
+        self.assertEqual(first["cleanup"]["worktree"]["status"], "preserved")
+        self.assertEqual(first["cleanup"]["local_branch"]["status"], "preserved")
+        self.assertEqual(first["cleanup"]["remote_branch"], {"status": "removed"})
+        self.git("update-ref", ref, head, cwd=self.origin)
+        note.unlink()
+        self.pull_requests.unlink()  # Any attempt to reconfirm the merge would fail.
+        retried = self.cli("merged", *args)
+        self.assertEqual(retried, first | {"cleanup": self.removed_cleanup()})
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.origin), head)
+        self.assertFalse(worktree.exists())
+        self.assert_branch_absent(ref, self.repo)
+
+        calls = self.repo.parent / "calls"
+        for command in ("git", "gh"):
+            executable = self.repo.parent / "bin" / command
+            executable.write_text(f"#!{sys.executable}\nfrom pathlib import Path\n"
+                                  f"Path({str(calls)!r}).touch()\nraise SystemExit(99)\n")
+            executable.chmod(0o700)
+        self.assertEqual(self.cli("merged", *args), retried)
+        self.assertFalse(calls.exists())
 
     def test_accept_report_retains_the_versioned_artifact(self):
         self.configure_test_workers()
@@ -269,6 +464,7 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         self.cli("verify", *args)
         accepted = self.cli("accept", *args)
         self.assertEqual(accepted["state"], "accepted")
+        self.assertEqual(accepted["cleanup"], {"worktree": {"status": "removed"}})
         self.assertIn("Useful result", Path(accepted["artifact"]["path"]).read_text())
         self.assertEqual(self.cli("accept", *args), accepted)
 

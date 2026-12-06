@@ -3,13 +3,14 @@
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import attempts, claim, policy, project, verify
+from . import attempts, claim, policy, processes, project, verify
 
 
 def registry(repo, directory, job):
@@ -109,20 +110,149 @@ def ready(db, repo, job):
     return {"job": job, "state": "ready", "pr": info["pr"], "head": head}
 
 
-def cleanup(repo, record):
+def preserved(reason):
+    return {"status": "preserved", "reason": reason}
+
+
+def cleanup_done(part):
+    return part is not None and part["status"] in ("removed", "absent")
+
+
+def disposable_paths(path, generated):
+    result = processes.run([
+        "git", "status", "--porcelain=v1", "-z", "--no-renames", "--ignore-submodules=none",
+        "--untracked-files=all", "--ignored=matching",
+    ], cwd=path)
+    if result.returncode:
+        raise ValueError("Cannot read worktree cleanliness")
+    generated_paths = []
+    for entry in os.fsdecode(result.stdout).split("\0"):
+        if not entry or entry.startswith("!! "):
+            continue
+        if not entry.startswith("?? "):
+            raise ValueError("Worktree has modified or staged tracked files")
+        name = entry[3:]
+        if not verify.matches(name, generated):
+            raise ValueError(f"Worktree has an untracked file outside verification.generated: {name!r}")
+        generated_paths.append(name)
+    return generated_paths
+
+
+def cleanup_worktree(repo, record, head):
     path = Path(record["worktree"])
-    listed = claim.worktrees(repo).get(path)
-    if listed is None and not path.exists() and not path.is_symlink():
-        return None
     branch = record["branch"]
-    expected = f"branch refs/heads/{branch}" if branch else "detached"
-    if path.is_symlink() or expected not in (listed or ()) or not verify.clean(path):
-        return "preserved because its identity or clean state could not be confirmed"
+    ref = f"refs/heads/{branch}" if branch else "HEAD"
+    expected = f"branch {ref}" if branch else "detached"
+
+    def registration():
+        if path.resolve() != path:
+            raise ValueError("Worktree path contains a symlink")
+        listed = claim.worktrees(repo).get(path)
+        if listed is None and not path.exists():
+            return ()
+        if not listed or expected not in listed:
+            raise ValueError("Worktree is not registered on the runner-owned branch or detached snapshot")
+        if not head or f"HEAD {head}" not in listed:
+            raise ValueError("Worktree HEAD differs from the recorded head")
+        if path.exists() and (
+            claim.git(path, "rev-parse", "--show-toplevel") != str(path)
+            or claim.git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            != claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            or claim.git(path, "rev-parse", "--symbolic-full-name", "HEAD") != ref
+            or claim.git(path, "rev-parse", "HEAD") != head
+        ):
+            raise ValueError("Worktree checkout does not match the recorded branch and head")
+        return listed
+
+    listed = registration()
+    if not listed:
+        return {"status": "absent"}
+    generated_paths = []
+    if path.exists() and branch:
+        settings = policy.settings(repo)["verification"]
+        generated = settings.get("generated", []) if isinstance(settings, dict) else None
+        if not isinstance(generated, list) or any(not isinstance(value, str) or not value for value in generated):
+            return preserved("verification.generated must be an array of nonempty strings")
+        generated_paths = disposable_paths(path, generated)
+    elif path.exists() and not verify.clean(path):
+        return preserved("Detached worktree contains local files or changes")
     try:
         claim.git(repo, "worktree", "remove", str(path))
-    except (OSError, ValueError):
-        return "preserved because Git could not remove it"
-    return None
+    except ValueError:
+        if not generated_paths:
+            raise
+        listed = registration()
+        if not listed:
+            return {"status": "absent"}
+        if any(field.split(" ", 1)[0] == "locked" for field in listed):
+            raise
+        # Recheck before cleaning and let Git protect tracked paths and nested repositories.
+        generated_paths = disposable_paths(path, generated)
+        for start in range(0, len(generated_paths), 100):
+            claim.git(path, "--literal-pathspecs", "clean", "-fdx", "--", *generated_paths[start:start + 100])
+        if not registration():
+            return {"status": "absent"}
+        claim.git(repo, "worktree", "remove", str(path))
+    return {"status": "removed"}
+
+
+def cleanup_local_branch(repo, branch, head):
+    ref = f"refs/heads/{branch}"
+    if not claim.ref_exists(repo, ref):
+        return {"status": "absent"}
+    if not head or claim.git(repo, "show-ref", "--verify", "--hash", ref) != head:
+        return preserved("Local branch differs from the recorded head")
+    claim.git(repo, "branch", "-D", "--", branch)
+    return {"status": "removed"}
+
+
+def cleanup_remote_branch(repo, record, published):
+    if not published:
+        return preserved("Original origin identity or published head was not recorded")
+    target, digest = claim.publication_target(repo)
+    if (target, digest) != (record["github_repo"], record["origin_digest"]):
+        return preserved("Origin changed since this claim was reserved")
+    ref = f"refs/heads/{record['branch']}"
+    expected = f"{published}\t{ref}"
+    remote = claim.git(repo, "ls-remote", "--heads", "origin", ref)
+    if not remote:
+        return {"status": "absent"}
+    if remote != expected:
+        return preserved("Remote branch differs from the published head")
+    try:
+        claim.git(repo, "push", f"--force-with-lease={ref}:{published}", "origin", "--delete", ref)
+    except ValueError:
+        remote = claim.git(repo, "ls-remote", "--heads", "origin", ref)
+        if not remote:
+            return {"status": "absent"}
+        if remote != expected:
+            return preserved("Remote branch changed during deletion")
+        raise
+    return {"status": "removed"}
+
+
+def cleanup(repo, record, previous, *, save):
+    results = dict(previous) if isinstance(previous, dict) else {}
+    head = record["cleanup_head"]
+    branch = record["branch"]
+
+    def run(part, operation, *args):
+        if cleanup_done(results.get(part)):
+            return
+        try:
+            results[part] = operation(*args)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+            results[part] = preserved(str(error))
+        save(results)
+
+    run("worktree", cleanup_worktree, repo, record, head)
+    if branch:
+        if cleanup_done(results["worktree"]):
+            run("local_branch", cleanup_local_branch, repo, branch, head)
+        else:
+            run("local_branch", preserved, "Worktree cleanup is pending")
+        run("remote_branch", cleanup_remote_branch, repo, record, record.get("published_head"))
+    return results
 
 
 def accepted_artifact(repo, job):
@@ -168,18 +298,42 @@ def finalize(db, repo, job, *, report_only):
     info = verify.details(db, job)
     if bool(info["branch"]) == report_only:
         raise ValueError("Use merged for code jobs and accept for reports")
-    common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     state = "accepted" if report_only else "merged"
-    with claim.repository_lock(common) as directory:
-        db.execute("""CREATE TABLE IF NOT EXISTS completions (
-            job TEXT PRIMARY KEY REFERENCES jobs(id), details TEXT NOT NULL
-        )""")
+    parts = ("worktree",) if report_only else ("worktree", "local_branch", "remote_branch")
+    db.execute("""CREATE TABLE IF NOT EXISTS completions (
+        job TEXT PRIMARY KEY REFERENCES jobs(id), details TEXT NOT NULL, cleanup_context TEXT
+    )""")
+
+    def completed():
         previous = db.execute("SELECT details FROM completions WHERE job = ?", (job,)).fetchone()
         if previous:
             result = json.loads(previous["details"])
-            if result["cleanup"] is None:
+            results = result["cleanup"]
+            if isinstance(results, dict) and all(cleanup_done(results.get(part)) for part in parts):
                 return result
+
+    if (result := completed()) is not None:
+        return result
+    common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    with claim.repository_lock(common) as directory:
+        if (result := completed()) is not None:
+            return result
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(completions)")}
+        if "cleanup_context" not in columns:
+            db.execute("ALTER TABLE completions ADD COLUMN cleanup_context TEXT")
+        previous = db.execute("SELECT * FROM completions WHERE job = ?", (job,)).fetchone()
+        if previous:
+            result = json.loads(previous["details"])
+            context = json.loads(previous["cleanup_context"]) if previous["cleanup_context"] else None
+            if context is None:
+                # Older releases discarded their registry even when cleanup was incomplete.
+                report = verify.load_report(db, job) if not report_only else None
+                head = report["head"] if report and report["status"] == "pass" else info["head"]
+                context = {"cleanup_head": head}
+                if report_only and result["cleanup"] is None:
+                    result["cleanup"] = {"worktree": {"status": "absent"}}
         else:
+            context = {"cleanup_head": info["head"]}
             if report_only:
                 verify.require_current(db, repo, directory, job, info)
                 result = {"job": job, "state": state, "artifact": accepted_artifact(repo, job),
@@ -189,11 +343,22 @@ def finalize(db, repo, job, *, report_only):
                 pr = pr_view(repo, record)
                 if pr.get("state") != "MERGED" or not pr.get("mergedAt"):
                     raise ValueError("GitHub has not confirmed a human merge")
+                published = record.get("published_head", record["head"])
+                context = {key: record[key] for key in ("github_repo", "origin_digest")}
+                context.update(cleanup_head=published, published_head=published)
                 result = {"job": job, "state": state, "pr": info["pr"], "merged_at": pr["mergedAt"]}
-        result["cleanup"] = cleanup(repo, info)
-        with db:
-            db.execute("INSERT INTO completions VALUES (?, ?) ON CONFLICT(job) DO UPDATE SET details = excluded.details",
-                       (job, project.json_text(result)))
-            db.execute("UPDATE jobs SET state = ? WHERE id = ?", (state, job))
+            result["cleanup"] = {}
+
+        def save(results):
+            result["cleanup"] = results
+            with db:
+                db.execute("""INSERT INTO completions (job, details, cleanup_context) VALUES (?, ?, ?)
+                              ON CONFLICT(job) DO UPDATE SET
+                              details = excluded.details, cleanup_context = excluded.cleanup_context""",
+                           (job, project.json_text(result), project.json_text(context)))
+                db.execute("UPDATE jobs SET state = ? WHERE id = ?", (state, job))
+
+        save(result["cleanup"])
         claim.record_path(repo, directory, job).unlink(missing_ok=True)
+        cleanup(repo, info | context, result["cleanup"], save=save)
     return result
