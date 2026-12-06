@@ -86,7 +86,7 @@ if args == ['login', 'status']:
 if args == ['--version']:
     print('codex-cli 1.2.3')
     sys.exit(0)
-if args == ['sandbox', 'linux', '--', '/bin/true']:
+if args == ['sandbox', '--', '/bin/true']:
     sys.exit(0)
 resume = args[args.index('resume') + 1] if 'resume' in args[:-1] else None
 print(json.dumps({'type': 'thread.started', 'thread_id': resume or f'fake-{os.getpid()}', 'resume': resume}), flush=True)

@@ -40,8 +40,15 @@ def auth(provider, cwd):
 def preflight(provider, cwd):
     if provider != "codex":
         return
-    outcome = processes.run(["codex", "sandbox", "linux", "--", "/bin/true"], cwd=cwd, timeout=10,
-                            env=policy.worker_env(provider), inherit=False)
+    env = policy.worker_env(provider)
+    outcome = processes.run(["codex", "sandbox", "--", "/bin/true"], cwd=cwd, timeout=10,
+                            env=env, inherit=False)
+    if outcome.returncode:
+        help_result = processes.run(["codex", "sandbox", "--help"], cwd=cwd, timeout=10,
+                                    env=env, inherit=False)
+        if re.search(rb"^\s+linux\s{2,}", help_result.stdout, re.MULTILINE):
+            outcome = processes.run(["codex", "sandbox", "linux", "--", "/bin/true"], cwd=cwd,
+                                    timeout=10, env=env, inherit=False)
     if outcome.returncode:
         raise ValueError("Codex could not start its Linux sandbox on this host")
 
