@@ -332,6 +332,12 @@ def publish(repo, args):
 
 
 def serve(repo, port):
+    extra_hosts = read_settings(repo).get("allowed_hosts", [])
+    if not isinstance(extra_hosts, list) or any(
+        not isinstance(host, str) or not host for host in extra_hosts
+    ):
+        raise ValueError("workspace.allowed_hosts must be a list of nonempty hostnames")
+    allowed_hosts = {"127.0.0.1", "localhost", *extra_hosts}
     path = directory(repo) / "index.html"
     build(repo)
     class Handler(BaseHTTPRequestHandler):
@@ -340,7 +346,7 @@ def serve(repo, port):
                 self.send_error(404)
                 return
             host = self.headers.get("Host", "").split(":", 1)[0]
-            if host not in ("127.0.0.1", "localhost"):
+            if host not in allowed_hosts:
                 self.send_error(403)
                 return
             snapshot_file = path.with_name("state.json")
