@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from . import attempts, claim, dashboard, feedback, handoffs, interviews, lifecycle, processes, project
-from . import provider_quota, quota, records, routing, verify, workspace
+from . import manager, provider_quota, quota, records, routing, session, verify, workspace
 
 
 def add_command(subcommands, name, **kwargs):
@@ -32,6 +32,13 @@ def parse_args(argv):
         return command
 
     project_command("init").add_argument("--project")
+    new = project_command("new")
+    new.add_argument("name")
+    new.add_argument("provider")
+    new.add_argument("--no-remote-control", action="store_true")
+    new.add_argument("--no-statusline", action="store_true")
+    manager_actions = add_command(commands, "manager").add_subparsers(dest="action", required=True)
+    add_command(manager_actions, "instructions")
     plan = project_command("plan")
     actions = plan.add_subparsers(dest="action", required=True)
     for action in ("add", "edit"):
@@ -107,7 +114,10 @@ def parse_args(argv):
     publish.add_argument("--record-version")
     publish.add_argument("--record-hash")
     publish.add_argument("--private-confirmed", action="store_true")
-    add_command(workspace_actions, "serve").add_argument("--port", type=int, default=8765)
+    serve = add_command(workspace_actions, "serve")
+    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--ready-fd", type=int, help=argparse.SUPPRESS)
+    serve.add_argument("--lifetime-fd", type=int, help=argparse.SUPPRESS)
     interview = project_command("interview").add_subparsers(dest="action", required=True)
     add_command(interview, "list")
     add_command(interview, "models").add_argument("--provider", choices=project.PROVIDERS, required=True)
@@ -166,15 +176,16 @@ def quota_command(args):
         count = quota.capture(quota.read_frame(sys.stdin.buffer), args.account)
         return {"updated": count}, None
     if args.claude_settings:
-        account = quota.account_label(args.account)
-        settings = {
-            "statusLine": {
-                "type": "command",
-                "command": shlex.join(["agentrun", "quota", "--account", account,
-                                       "--capture-claude-statusline"]),
-            }
-        }
-        return settings, json.dumps(settings, indent=2)
+        executable = session.agentrun_executable()
+        summary = quota.claude_settings_json(args.account, executable or "agentrun")
+        settings = json.loads(summary)
+        if executable is None:
+            # Preserve the PATH-based callback when inspecting settings from a source checkout.
+            statusline = settings["statusLine"]
+            command = shlex.split(statusline["command"])
+            statusline["command"] = shlex.join(["agentrun", *command[1:]])
+            summary = json.dumps(settings, indent=2)
+        return settings, summary
     if args.refresh:
         provider_quota.refresh(args.provider, args.account)
     if args.provider == "claude":
@@ -201,6 +212,9 @@ def quota_command(args):
 def run(args):
     if args.command == "quota":
         return quota_command(args)
+    if args.command == "manager":
+        instructions = manager.manager_instructions()
+        return {"instructions": instructions}, instructions
     if args.command == "init":
         result = project.init(args.repo, args.project or args.repo.resolve().name)
         return result, f"Project {result['project']} at {result['repo']}"
@@ -209,7 +223,7 @@ def run(args):
         with closing(project.open_state(repo)):
             pass
         if args.action == "serve":
-            workspace.serve(repo, args.port)
+            workspace.serve(repo, args.port, ready_fd=args.ready_fd, lifetime_fd=args.lifetime_fd)
             return None, None
         if args.action == "build":
             result = workspace.build(repo)
@@ -454,6 +468,11 @@ def update_outputs(args, result):
 def main(argv=None):
     args = parse_args(argv)
     try:
+        if args.command == "new":
+            return session.run_new(
+                args.repo, args.name, args.provider,
+                remote_control=not args.no_remote_control, statusline=not args.no_statusline,
+            )
         result, summary = run(args)
     except KeyboardInterrupt:
         return 130
@@ -470,5 +489,5 @@ def main(argv=None):
     if args.json and result is not None:
         print(json.dumps(result, allow_nan=False))
     elif summary is not None:
-        print(summary)
+        print(summary, end="" if args.command == "manager" and summary.endswith("\n") else "\n")
     return int(args.command in ("verify", "trial-merge") and result["status"] != "pass")
