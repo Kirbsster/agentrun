@@ -5,9 +5,11 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import uuid
 from contextlib import contextmanager
+from functools import cache
 from pathlib import Path, PurePosixPath
 
 from . import processes, project
@@ -34,30 +36,73 @@ def git(repo, *args):
     return invoke(["git", *args], repo)
 
 
-def github_repo(origin):
+GITHUB_ORIGIN_ERROR = "Code claims require origin to be a GitHub.com repository"
+
+
+def ssh_hostname(host, *, run=None):
+    if run is None:
+        run = subprocess.run
+    try:
+        result = run(["ssh", "-G", host], capture_output=True, text=True, timeout=2, check=True)
+    except OSError as exc:
+        raise ValueError(f"{GITHUB_ORIGIN_ERROR} (could not run ssh for alias {host!r})") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"{GITHUB_ORIGIN_ERROR} (ssh timed out for alias {host!r})") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"{GITHUB_ORIGIN_ERROR} (ssh failed for alias {host!r})") from exc
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "hostname":
+            return fields[1]
+    raise ValueError(f"{GITHUB_ORIGIN_ERROR} (ssh returned no hostname for alias {host!r})")
+
+
+def _github_repo(origin, resolve_ssh):
     # Explicit GitHub target prevents gh from selecting a fork or unrelated remote.
-    match = re.fullmatch(
-        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
-        r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?",
-        origin,
-    )
+    literal = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)(.*)", origin)
+    if literal:
+        path = literal[1].removesuffix("/")
+    else:
+        if "://" in origin:
+            remote = re.fullmatch(r"ssh://(?:[^@/:\s]+@)?([^@/:]*)(?::[0-9]+)?/(.*)", origin)
+        else:
+            remote = re.fullmatch(r"(?:[^@/:\s]+@)?([^@/:]*):(.*)", origin)
+        if not remote:
+            return None
+        host, path = remote.groups()
+        if host.lower() == "github.com":
+            return None
+        if host.startswith("-") or not re.fullmatch(r"[A-Za-z0-9_.-]+", host):
+            raise ValueError(f"{GITHUB_ORIGIN_ERROR} (invalid SSH alias {host!r})")
+        if resolve_ssh(host).lower() != "github.com":
+            return None
+    match = re.fullmatch(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?", path)
     if not match or any(group in (".", "..") for group in match.groups()):
-        raise ValueError("Code claims require origin to be a GitHub.com repository")
+        raise ValueError(GITHUB_ORIGIN_ERROR)
     return "/".join(match.groups())
 
 
-def publication_target(repo):
+def github_repo(origin, *, resolve_ssh=ssh_hostname):
+    target = _github_repo(origin, resolve_ssh)
+    if target is None:
+        raise ValueError(GITHUB_ORIGIN_ERROR)
+    return target
+
+
+def publication_target(repo, *, resolve_ssh=ssh_hostname):
     configured = git(repo, "config", "--get-all", "remote.origin.url").splitlines()
     fetch = git(repo, "remote", "get-url", "--all", "origin").splitlines()
     push = git(repo, "remote", "get-url", "--all", "--push", "origin").splitlines()
     if len(configured) != 1 or len(fetch) != 1 or len(push) != 1:
         raise ValueError("Code claims require a single origin fetch and push target")
-    target = github_repo(configured[0])
-    if fetch != push and any(github_repo(url) != target for url in (fetch[0], push[0])):
+    resolve_ssh = cache(resolve_ssh)
+    target = github_repo(configured[0], resolve_ssh=resolve_ssh)
+    fetch_target = _github_repo(fetch[0], resolve_ssh)
+    push_target = fetch_target if fetch == push else _github_repo(push[0], resolve_ssh)
+    if fetch != push and (fetch_target != target or push_target != target):
         raise ValueError("Origin fetch and push targets must use the same GitHub repository")
-    for url in set(fetch + push):
-        if "github.com" in url and github_repo(url) != target:
-            raise ValueError("An origin URL rewrite targets a different GitHub repository")
+    if fetch_target is not None and fetch_target != target:
+        raise ValueError("An origin URL rewrite targets a different GitHub repository")
     digest = hashlib.sha256("\0".join(configured + fetch + push).encode()).hexdigest()
     return target, digest
 

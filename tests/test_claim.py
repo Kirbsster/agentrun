@@ -8,9 +8,83 @@ import sys
 import tempfile
 import time
 import unittest
+from functools import partial
 from pathlib import Path
+from unittest.mock import Mock, patch
 
-from agentrun import verify
+from agentrun import claim, verify
+
+
+class GitHubOriginTests(unittest.TestCase):
+    def test_literal_urls_and_non_github_https_do_not_resolve_ssh(self):
+        resolver = Mock()
+        for url in ("https://github.com/Kirbsster/sketch.git",
+                    "git@github.com:Kirbsster/sketch.git",
+                    "ssh://git@github.com/Kirbsster/sketch.git/"):
+            with self.subTest(url=url):
+                self.assertEqual(claim.github_repo(url, resolve_ssh=resolver), "Kirbsster/sketch")
+        with self.assertRaisesRegex(ValueError, claim.GITHUB_ORIGIN_ERROR):
+            claim.github_repo("https://gitlab.example/owner/repo", resolve_ssh=resolver)
+        resolver.assert_not_called()
+
+    def test_ssh_aliases(self):
+        for url in ("git@github-sketch:Kirbsster/sketch.git",
+                    "ssh://git@github-sketch/Kirbsster/sketch.git",
+                    "github-sketch:Kirbsster/sketch",
+                    "ssh://github-sketch:22/Kirbsster/sketch"):
+            with self.subTest(url=url):
+                run = Mock(return_value=subprocess.CompletedProcess(
+                    [], 0, "user git\n\nhostname GitHub.COM\n", ""))
+                resolver = partial(claim.ssh_hostname, run=run)
+                self.assertEqual(claim.github_repo(url, resolve_ssh=resolver), "Kirbsster/sketch")
+                run.assert_called_once_with(
+                    ["ssh", "-G", "github-sketch"], capture_output=True, text=True, timeout=2, check=True)
+
+    def test_ssh_alias_rejects_other_hosts_and_invalid_repository_paths(self):
+        for url, hostname in (("git@github-sketch:Kirbsster/sketch.git", "gitlab.example"),
+                              ("git@github-sketch:../sketch.git", "github.com"),
+                              ("ssh://github-sketch/Kirbsster/...git", "github.com"),
+                              ("ssh://github-sketch/Kirbsster/sketch+extra", "github.com")):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, claim.GITHUB_ORIGIN_ERROR):
+                claim.github_repo(url, resolve_ssh=Mock(return_value=hostname))
+
+    def test_invalid_ssh_aliases_never_run_ssh(self):
+        resolver = Mock()
+        for url in ("git@-alias:owner/repo", "ssh://git@bad alias/owner/repo",
+                    "git@:owner/repo", "ssh://bad+alias/owner/repo"):
+            with self.subTest(url=url), self.assertRaisesRegex(ValueError, "invalid SSH alias"):
+                claim.github_repo(url, resolve_ssh=resolver)
+        resolver.assert_not_called()
+
+    def test_ssh_errors_name_the_alias(self):
+        argv = ["ssh", "-G", "github-sketch"]
+        for failure in (FileNotFoundError(), subprocess.TimeoutExpired(argv, 2),
+                        subprocess.CalledProcessError(1, argv)):
+            with self.subTest(failure=failure), self.assertRaisesRegex(
+                ValueError, claim.GITHUB_ORIGIN_ERROR + r".*github-sketch"
+            ):
+                resolver = partial(claim.ssh_hostname, run=Mock(side_effect=failure))
+                claim.github_repo("git@github-sketch:owner/repo", resolve_ssh=resolver)
+
+    def test_publication_target_resolves_each_alias_once_per_call(self):
+        resolver = Mock(return_value="github.com")
+        configured = "git@github-sketch:Kirbsster/sketch.git"
+        push = "ssh://git@github-sketch/Kirbsster/sketch"
+        for _ in range(2):
+            with patch.object(claim, "git", side_effect=[configured, configured, push]):
+                self.assertEqual(claim.publication_target(None, resolve_ssh=resolver)[0], "Kirbsster/sketch")
+            resolver.assert_called_once_with("github-sketch")
+            resolver.reset_mock()
+
+    def test_publication_target_rejects_alias_rewrites_to_different_repositories(self):
+        resolver = Mock(return_value="github.com")
+        configured = "git@github-fetch:Kirbsster/sketch.git"
+        wrong = "ssh://git@github-push/Kirbsster/other.git"
+        for fetch, push in ((configured, wrong), (wrong, wrong)):
+            with self.subTest(fetch=fetch, push=push), patch.object(
+                claim, "git", side_effect=[configured, fetch, push]
+            ), self.assertRaisesRegex(ValueError, "GitHub repository"):
+                claim.publication_target(None, resolve_ssh=resolver)
 
 
 class ClaimTests(unittest.TestCase):
