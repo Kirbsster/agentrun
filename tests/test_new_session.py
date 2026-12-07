@@ -73,7 +73,25 @@ class NewSessionTests(unittest.TestCase):
         )
         self.executable("agentrun", f"#!{sys.executable}\nfrom agentrun.cli import main\nraise SystemExit(main())\n")
         self.executable("claude", f"#!{sys.executable}\n{FAKE_CLAUDE}")
-        self.executable("tailscale", '#!/bin/sh\n[ "$*" = "serve status --json" ] || exit 99\necho "{}"\n')
+        self.proxy_marker = self.temp / "tailscale.json"
+        self.env["FAKE_TAILSCALE_MARKER"] = str(self.proxy_marker)
+        self.executable("tailscale", f"#!{sys.executable}\n" + """
+import json
+import os
+import sys
+from pathlib import Path
+
+marker = Path(os.environ["FAKE_TAILSCALE_MARKER"])
+if sys.argv[1:] == ["serve", "status", "--json"]:
+    print(marker.read_text() if marker.exists() else "{}")
+elif os.environ.get("FAKE_TAILSCALE_SETUP") == "allow":
+    port = sys.argv[3].split("=", 1)[1]
+    marker.write_text(json.dumps({
+        "Web": {f"127.0.0.1:{port}": {"Handlers": {"/": {"Proxy": sys.argv[4]}}}},
+    }))
+else:
+    sys.exit("operator permission required")
+""")
 
     def executable(self, name, script):
         path = self.bin / name
@@ -143,12 +161,15 @@ class NewSessionTests(unittest.TestCase):
 
     def test_view_is_ready_before_claude_and_stops_after_exit(self):
         self.config({"workers": {"claude": {"account": "pilot"}}})
-        child, terminal = self.start_new(from_module=True)
+        self.env["FAKE_TAILSCALE_SETUP"] = "allow"
+        child, terminal = self.start_new("--no-proxy-setup", from_module=True)
         output = self.finish(child, terminal)
         record = json.loads(self.marker.read_text())
         port = record["port"]
         self.assertIn(f"http://127.0.0.1:{port}/", output)
         self.assertIn(f"tailscale serve --bg --https={port} http://127.0.0.1:{port}", output)
+        self.assertNotIn("Warning: workspace proxy setup failed", output)
+        self.assertFalse(self.proxy_marker.exists())
         self.assertEqual(record["status"], 200)
         self.assertEqual(record["cwd"], str(self.repo))
         self.assertEqual(record["tty"], [True, True, True])
@@ -222,6 +243,25 @@ class NewSessionTests(unittest.TestCase):
                         self.assertEqual(json.loads(self.store.read_text())["hosts"][socket.gethostname()],
                                          {str(self.repo): port})
 
+    def test_missing_proxy_is_mapped_before_starting_claude(self):
+        self.config({"workspace": {"allowed_hosts": ["127.0.0.1"]}})
+        self.env["FAKE_TAILSCALE_SETUP"] = "allow"
+        output = self.finish(*self.start_new())
+        record = json.loads(self.marker.read_text())
+        self.assertIn(f"Mapped tailscale serve: https://127.0.0.1:{record['port']}", output)
+        self.assertIn("probe failed", output)
+        self.assertEqual(record["status"], 200)
+        self.assert_view_stopped(record["port"])
+
+    def test_proxy_setup_failure_prints_setup_and_starts_locally(self):
+        output = self.finish(*self.start_new())
+        record = json.loads(self.marker.read_text())
+        port = record["port"]
+        self.assertIn("Warning: workspace proxy setup failed: operator permission required", output)
+        self.assertIn(f"One-time workspace proxy setup: tailscale serve --bg --https={port} http://127.0.0.1:{port}", output)
+        self.assertEqual(record["status"], 200)
+        self.assert_view_stopped(port)
+
     def test_proxy_failure_is_local_only_and_claude_signal_status_is_preserved(self):
         self.executable("tailscale", '#!/bin/sh\necho "not logged in" >&2\nexit 2\n')
         self.env["FAKE_CLAUDE_MODE"] = "signal"
@@ -291,7 +331,7 @@ class NewSessionTests(unittest.TestCase):
     def test_mapped_proxy_reports_http_result(self):
         url = "https://workspace.example:8765"
         with (
-            patch.object(session_ports, "proxy_status", return_value={"state": "mapped", "url": url}) as proxy,
+            patch.object(session_ports, "ensure_proxy", return_value={"state": "mapped", "url": url}) as proxy,
             patch.object(session_ports, "probe", return_value=503) as probe,
             patch("sys.stdout") as stdout,
             patch("sys.stderr") as stderr,

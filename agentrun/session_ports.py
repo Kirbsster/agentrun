@@ -1,4 +1,4 @@
-"""Stable per-project workspace ports and read-only Tailscale proxy status."""
+"""Stable per-project workspace ports and Tailscale proxy setup."""
 
 from __future__ import annotations
 
@@ -237,8 +237,14 @@ def release(
                 pending.pop(reserved_port, None)
 
 
-def _setup_command(port: int) -> str:
-    return f"tailscale serve --bg --https={port} http://127.0.0.1:{port}"
+def _setup_argv(port: int) -> list[str]:
+    return ["tailscale", "serve", "--bg", f"--https={port}", f"http://127.0.0.1:{port}"]
+
+
+def _run_tailscale(argv, run, timeout):
+    if run is not None:
+        return run(argv, timeout=timeout)
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
 
 
 def _matches_backend(proxy_target: object, port: int) -> bool:
@@ -265,17 +271,8 @@ def proxy_status(
     argv = ["tailscale", "serve", "status", "--json"]
 
     try:
-        if run is None:
-            result = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        else:
-            result = run(argv, timeout=timeout)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        result = _run_tailscale(argv, run, timeout)
+    except (subprocess.SubprocessError, OSError) as exc:
         return {"state": "unknown", "url": None, "setup": None, "detail": str(exc)}
 
     returncode = getattr(result, "returncode", None)
@@ -335,12 +332,40 @@ def proxy_status(
             "detail": f"Port {validated} on {hostname} is mapped to {proxy_target!r}",
         }
 
+    tcp = payload.get("TCP")
+    if tcp is not None and not isinstance(tcp, dict):
+        return {"state": "unknown", "url": None, "setup": None, "detail": "Unexpected TCP section in tailscale status"}
+    if str(validated) in (tcp or {}) or any(key.endswith(f":{validated}") for key in web_by_lower):
+        return {
+            "state": "conflict",
+            "url": None,
+            "setup": None,
+            "detail": f"Port {validated} already has a Tailscale Serve listener",
+        }
+
     return {
         "state": "absent",
         "url": _https_url(hosts[0], validated) if hosts else None,
-        "setup": _setup_command(validated),
+        "setup": " ".join(_setup_argv(validated)),
         "detail": None,
     }
+
+
+def ensure_proxy(port: int, hostnames, *, run=None) -> dict:
+    """Set up a missing HTTPS mapping and read back its status."""
+    status = proxy_status(port, hostnames, run=run)
+    if status["state"] != "absent":
+        return status
+
+    try:
+        result = _run_tailscale(_setup_argv(port), run, DEFAULT_TIMEOUT)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return {**status, "detail": str(exc)}
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip() or (result.stdout or "").strip()
+        return {**status, "detail": detail or f"tailscale exited with status {result.returncode}"}
+
+    return {**proxy_status(port, hostnames, run=run), "created": True}
 
 
 def probe(url: str, *, timeout: float = DEFAULT_TIMEOUT) -> int | None:

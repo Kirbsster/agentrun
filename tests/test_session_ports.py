@@ -245,6 +245,67 @@ class ProxyStatusTests(unittest.TestCase):
             self.assertIsNone(result["setup"])
 
 
+class EnsureProxyTests(unittest.TestCase):
+    port = 8765
+    hostname = "workspace.example"
+    status_argv = ["tailscale", "serve", "status", "--json"]
+    setup_argv = ["tailscale", "serve", "--bg", "--https=8765", "http://127.0.0.1:8765"]
+
+    @staticmethod
+    def result(payload, *, returncode=0, stderr=""):
+        return subprocess.CompletedProcess([], returncode, json.dumps(payload), stderr)
+
+    def web(self, host, backend):
+        return {"Web": {f"{host}:{self.port}": {"Handlers": {"/": {"Proxy": backend}}}}}
+
+    def test_creates_absent_mapping_and_reads_back_status(self):
+        runner = mock.Mock(side_effect=[
+            self.result({}),
+            self.result({}),
+            self.result(self.web(self.hostname, "http://127.0.0.1:8765")),
+        ])
+        result = session_ports.ensure_proxy(self.port, [self.hostname], run=runner)
+        self.assertEqual(result["state"], "mapped")
+        self.assertEqual(result["url"], f"https://{self.hostname}:{self.port}")
+        self.assertIs(result["created"], True)
+        self.assertEqual(runner.call_args_list, [
+            mock.call(argv, timeout=session_ports.DEFAULT_TIMEOUT)
+            for argv in (self.status_argv, self.setup_argv, self.status_argv)
+        ])
+
+    def test_existing_listeners_and_unknown_status_never_trigger_setup(self):
+        for response, state in (
+            (self.result(self.web(self.hostname, "http://127.0.0.1:8765")), "mapped"),
+            (self.result(self.web(self.hostname, "http://127.0.0.1:9999")), "conflict"),
+            (self.result(self.web("other.example", "http://127.0.0.1:9999")), "conflict"),
+            (self.result({"TCP": {"8765": {"TCPForward": "127.0.0.1:9999"}}}), "conflict"),
+            (FileNotFoundError("tailscale"), "unknown"),
+        ):
+            with self.subTest(response=response):
+                runner = mock.Mock(side_effect=[response])
+                result = session_ports.ensure_proxy(self.port, [self.hostname], run=runner)
+                self.assertEqual(result["state"], state)
+                self.assertFalse(result.get("created"))
+                runner.assert_called_once_with(self.status_argv, timeout=session_ports.DEFAULT_TIMEOUT)
+
+    def test_failed_setup_returns_absent_with_error_and_command(self):
+        for response, detail in (
+            (self.result({}, returncode=1, stderr="operator permission required\n"), "operator permission required"),
+            (subprocess.TimeoutExpired(self.setup_argv, 5), "timed out"),
+        ):
+            with self.subTest(response=response):
+                runner = mock.Mock(side_effect=[self.result({}), response])
+                result = session_ports.ensure_proxy(self.port, [self.hostname], run=runner)
+                self.assertEqual(result["state"], "absent")
+                self.assertIn(detail, result["detail"])
+                self.assertEqual(result["setup"], " ".join(self.setup_argv))
+                self.assertFalse(result.get("created"))
+                self.assertEqual(runner.call_args_list, [
+                    mock.call(argv, timeout=session_ports.DEFAULT_TIMEOUT)
+                    for argv in (self.status_argv, self.setup_argv)
+                ])
+
+
 class ProbeTests(unittest.TestCase):
     def test_probe_returns_status_without_following_redirects(self):
         fake_conn = mock.MagicMock()
