@@ -6,7 +6,114 @@ model selection, versioned briefs, job claims, detached workers, verification, h
 observation, subscription quota capture, and a static workspace.
 See [Phase 0 findings](PHASE_0_CAPABILITIES.md) for the tested provider interfaces.
 
-## Run locally
+## Quick start
+
+### 1. One-time machine setup
+
+Install `agentrun` globally with `uv` so the bare `agentrun` command is available in every project:
+
+```sh
+uv tool install git+https://github.com/Kirbsster/agentrun
+```
+
+Upgrade later with:
+
+```sh
+uv tool upgrade agentrun
+```
+
+For `uv`-based projects that want a pinned per-project version, you can optionally add it as a dev
+dependency with `uv add --dev git+https://github.com/Kirbsster/agentrun`.
+
+Optionally add a `project_defaults` block to your shared
+`${XDG_STATE_HOME:-$HOME/.local/state}/agentrun/policy.json` so newly initialized projects receive
+your machine defaults automatically:
+
+```json
+{
+  "project_defaults": {
+    "workspace": {
+      "allowed_hosts": ["vm.tail5f5fd0.ts.net"],
+      "port_range": [8765, 8799]
+    },
+    "workers": {
+      "claude": {"account": "pilot", "subscription_only": true},
+      "codex": {"account": "codex", "subscription_only": true},
+      "agy": {"account": "agy", "subscription_only": true}
+    },
+    "routing": {
+      "ladders": {
+        "agy": [
+          {"model": "gemini-4-neon-low", "effort": "low"},
+          {"model": "gemini-4-neon-medium", "effort": "medium"},
+          {"model": "gemini-4-neon-high", "effort": "high"}
+        ],
+        "codex": [
+          {"model": "gpt-6.2-sol", "effort": "low"},
+          {"model": "gpt-6.2-sol", "effort": "medium"},
+          {"model": "gpt-6.2-sol", "effort": "high"}
+        ]
+      }
+    }
+  }
+}
+```
+
+Supported `project_defaults` keys:
+
+- `workspace.allowed_hosts`: list of nonempty hostnames allowed to reach the local workspace view.
+- `workspace.port_range`: ascending `[start, end]` port pair (default `[8765, 8799]`).
+- `workers`: map of provider (`claude`, `codex`, `agy`) to worker profile (`account` alias and
+  `subscription_only` boolean).
+- `routing.ladders`: map of provider to ordered `{"model", "effort"}` tiers, lowest first.
+
+If `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`, or a project
+`.claude/settings.json` / `.claude/settings.local.json`) already defines a `statusLine`,
+`agentrun new` leaves it alone. Otherwise it attaches the quota status-line receiver automatically.
+
+### 2. Start a session in any project
+
+```sh
+cd PROJECT && agentrun new SESSIONNAME claude
+```
+
+`agentrun new` initializes the repository if needed, starts a session-owned workspace view on a
+stable per-project port, prints its URLs, and launches an interactive foreground Claude manager
+session with Remote Control enabled and the packaged manager instructions loaded:
+
+- Local URL: `http://127.0.0.1:PORT/`
+- Tailscale URL: either `https://HOST:PORT (HTTP 200)` when a matching `tailscale serve` proxy is
+  already active and responds, a stderr warning if the probe fails, or the one-time setup line
+  `One-time workspace proxy setup: tailscale serve --bg --https=PORT http://127.0.0.1:PORT`.
+- The session waits for your first message before running anything.
+- When Claude exits, the session-owned workspace view stops automatically.
+- If initialization recorded a `verification_suggestion` in `.agentrun/config.json`, the manager
+  asks you to confirm it before dispatching the first code job.
+
+Options for `agentrun new`:
+
+- `--repo REPO`: target repository path (defaults to the current working directory).
+- `--no-remote-control`: start Claude without `--remote-control`.
+- `--no-statusline`: skip attaching the automatic Claude quota status-line override.
+
+Inspect the packaged manager instructions at any time with `agentrun manager instructions`.
+`agentrun tmux --name my-project` remains available as an optional terminal workflow.
+
+### 3. Troubleshooting
+
+- **Busy port (`address in use` / no free port in range):** stop the process using the project's
+  port, or set `workspace.port` or widen `workspace.port_range` in `.agentrun/config.json`.
+- **Proxy warnings:** if `tailscale serve status` fails, reports a conflict, or the HTTPS probe
+  does not return HTTP 200, `agentrun new` still starts locally and prints a warning to stderr.
+  Run the printed `tailscale serve --bg --https=PORT http://127.0.0.1:PORT` command once to add
+  the mapping, or inspect `tailscale serve status` to resolve a conflict.
+- **Releasing a port assignment:** per-project port assignments are persisted in
+  `${XDG_STATE_HOME:-$HOME/.local/state}/agentrun/session_ports.json` (under `hosts.<hostname>`).
+  Remove a repository's entry from that file to release its assigned port.
+- **Unsupported providers:** `agentrun new` currently supports only `claude` as the manager
+  provider; passing another provider exits with an error.
+
+## Manual session
 
 Install with `python3 -m pip install -e .` in a virtual environment, or use
 `python3 -m agentrun` from this checkout.
