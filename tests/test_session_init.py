@@ -36,7 +36,7 @@ class SessionInitTests(unittest.TestCase):
         workers = {"claude": {"account": "pilot"}, "codex": {"subscription_only": True}}
         ladders = {"codex": [{"model": "gpt-6.2-sol", "effort": effort} for effort in ("low", "medium")]}
         self.defaults({
-            "workspace": {"allowed_hosts": ["manager.example"], "port_range": [8765, 8799], "port": 8765},
+            "workspace": {"allowed_hosts": ["manager.example"], "port_range": [9000, 9010], "port": 8765},
             "workers": workers,
             "routing": {"ladders": ladders, "profile": "unseeded"},
             "verification": {"profiles": {"standard": [{"argv": ["ignored"]}]}},
@@ -46,11 +46,26 @@ class SessionInitTests(unittest.TestCase):
         config = policy.settings(self.repo)
         self.assertEqual(config["workspace"], policy.DEFAULT_PROJECT["workspace"] | {
             "allowed_hosts": ["manager.example"],
+            "port_range": [9000, 9010],
         })
         self.assertEqual(config["routing"], {"ladders": ladders})
         self.assertEqual(config["workers"], workers)
         self.assertEqual(config["verification"], policy.DEFAULT_PROJECT["verification"])
         self.assertNotIn("verification_suggestion", config)
+
+    def test_fresh_project_seeds_port_range_without_allowed_hosts(self):
+        self.defaults({"workspace": {"port_range": [9000, 9010]}})
+        project.ensure_initialized(self.repo)
+        config = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(config["workspace"], policy.DEFAULT_PROJECT["workspace"] | {
+            "port_range": [9000, 9010],
+        })
+
+    def test_project_defaults_omit_workspace_without_seedable_keys(self):
+        self.defaults({"workspace": {"port": 9000}})
+        self.assertNotIn("workspace", policy.project_defaults())
+        project.ensure_initialized(self.repo)
+        self.assertEqual(policy.settings(self.repo)["workspace"], policy.DEFAULT_PROJECT["workspace"])
 
     def test_reuse_preserves_project_name_and_config_even_if_policy_changes(self):
         project.init(self.repo, "Original")

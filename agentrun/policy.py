@@ -83,8 +83,13 @@ def project_defaults():
         raise ValueError(f"project_defaults.{exc}") from exc
 
     seed = {}
+    workspace_seed = {}
     if "allowed_hosts" in workspace:
-        seed["workspace"] = {"allowed_hosts": hosts}
+        workspace_seed["allowed_hosts"] = hosts
+    if "port_range" in workspace:
+        workspace_seed["port_range"] = ports
+    if workspace_seed:
+        seed["workspace"] = workspace_seed
     if "workers" in defaults:
         seed["workers"] = workers
     if "ladders" in defaults.get("routing", {}):
