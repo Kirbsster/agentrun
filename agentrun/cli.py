@@ -37,6 +37,10 @@ def parse_args(argv):
     new.add_argument("provider")
     new.add_argument("--no-remote-control", action="store_true")
     new.add_argument("--no-statusline", action="store_true")
+    new.add_argument(
+        "--no-proxy-setup", action="store_true",
+        help="Print the setup command for a missing Tailscale mapping",
+    )
     manager_actions = add_command(commands, "manager").add_subparsers(dest="action", required=True)
     add_command(manager_actions, "instructions")
     plan = project_command("plan")
@@ -472,6 +476,7 @@ def main(argv=None):
             return session.run_new(
                 args.repo, args.name, args.provider,
                 remote_control=not args.no_remote_control, statusline=not args.no_statusline,
+                proxy_setup=not args.no_proxy_setup,
             )
         result, summary = run(args)
     except KeyboardInterrupt:

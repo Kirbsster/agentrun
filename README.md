@@ -82,9 +82,9 @@ stable per-project port, prints its URLs, and launches an interactive foreground
 session with Remote Control enabled and the packaged manager instructions loaded:
 
 - Local URL: `http://127.0.0.1:PORT/`
-- Tailscale URL: either `https://HOST:PORT (HTTP 200)` when a matching `tailscale serve` proxy is
-  already active and responds, a stderr warning if the probe fails, or the one-time setup line
-  `One-time workspace proxy setup: tailscale serve --bg --https=PORT http://127.0.0.1:PORT`.
+- Tailscale URL: `agentrun new` automatically creates a missing HTTPS mapping for the project's
+  stable port and prints `Mapped tailscale serve: https://HOST:PORT`. It probes new and existing
+  mappings, then reports HTTP 200 or prints a warning. The mapping persists between sessions.
 - The session waits for your first message before running anything.
 - When Claude exits, the session-owned workspace view stops automatically.
 - If initialization recorded a `verification_suggestion` in `.agentrun/config.json`, the manager
@@ -95,6 +95,7 @@ Options for `agentrun new`:
 - `--repo REPO`: target repository path (defaults to the current working directory).
 - `--no-remote-control`: start Claude without `--remote-control`.
 - `--no-statusline`: skip attaching the automatic Claude quota status-line override.
+- `--no-proxy-setup`: print the one-time setup command for a missing mapping so you can run it yourself.
 
 Inspect the packaged manager instructions at any time with `agentrun manager instructions`.
 `agentrun tmux --name my-project` remains available as an optional terminal workflow.
@@ -103,10 +104,11 @@ Inspect the packaged manager instructions at any time with `agentrun manager ins
 
 - **Busy port (`address in use` / no free port in range):** stop the process using the project's
   port, or set `workspace.port` or widen `workspace.port_range` in `.agentrun/config.json`.
-- **Proxy warnings:** if `tailscale serve status` fails, reports a conflict, or the HTTPS probe
-  does not return HTTP 200, `agentrun new` still starts locally and prints a warning to stderr.
-  Run the printed `tailscale serve --bg --https=PORT http://127.0.0.1:PORT` command once to add
-  the mapping, or inspect `tailscale serve status` to resolve a conflict.
+- **Proxy warnings.** If checking, creating, or probing the mapping fails, `agentrun new` prints a
+  warning and still starts locally. If setup fails because of permissions, run the printed
+  `tailscale serve --bg --https=PORT http://127.0.0.1:PORT` command with `sudo`, or have an
+  administrator run `sudo tailscale set --operator="$USER"` from your shell to grant your user
+  permission, then retry. Inspect `tailscale serve status` to diagnose a conflict.
 - **Releasing a port assignment:** per-project port assignments are persisted in
   `${XDG_STATE_HOME:-$HOME/.local/state}/agentrun/session_ports.json` (under `hosts.<hostname>`).
   Remove a repository's entry from that file to release its assigned port.

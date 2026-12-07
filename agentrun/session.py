@@ -123,12 +123,15 @@ def _workspace(root, settings, try_bind, check_interrupted):
                 _reap(child)
 
 
-def _report_view(port, hosts):
+def _report_view(port, hosts, *, proxy_setup=True):
     print(f"http://127.0.0.1:{port}/", flush=True)
     try:
-        proxy = session_ports.proxy_status(port, hosts)
+        inspect_proxy = session_ports.ensure_proxy if proxy_setup else session_ports.proxy_status
+        proxy = inspect_proxy(port, hosts)
         if proxy["state"] == "mapped":
             url = proxy["url"]
+            if proxy.get("created"):
+                print(f"Mapped tailscale serve: {url}", flush=True)
             status = session_ports.probe(url)
             if status == 200:
                 print(f"{url} (HTTP 200)", flush=True)
@@ -136,6 +139,11 @@ def _report_view(port, hosts):
                 result = "probe failed" if status is None else f"HTTP {status}"
                 print(f"Warning: {url} ({result})", file=sys.stderr, flush=True)
         elif proxy["state"] == "absent":
+            detail = proxy["detail"]
+            if proxy.get("created"):
+                detail = "mapping was absent after setup"
+            if detail:
+                print(f"Warning: workspace proxy setup failed: {detail}", file=sys.stderr, flush=True)
             print(f"One-time workspace proxy setup: {proxy['setup']}", flush=True)
         else:
             print(f"Warning: workspace proxy {proxy['state']}: {proxy['detail']}",
@@ -144,7 +152,7 @@ def _report_view(port, hosts):
         print(f"Warning: workspace proxy check failed: {error}", file=sys.stderr, flush=True)
 
 
-def run_new(repo, name, provider, *, remote_control=True, statusline=True, try_bind=None):
+def run_new(repo, name, provider, *, remote_control=True, statusline=True, proxy_setup=True, try_bind=None):
     """Initialize and serve a project, then return the foreground session's exit status."""
     if provider != "claude":
         raise ValueError(f"Unsupported manager provider {provider!r}; only claude is supported")
@@ -177,7 +185,7 @@ def run_new(repo, name, provider, *, remote_control=True, statusline=True, try_b
             settings = policy.settings(root)
             with _workspace(root, settings, try_bind, check_interrupted) as (port, view):
                 check_interrupted()
-                _report_view(port, settings["workspace"].get("allowed_hosts"))
+                _report_view(port, settings["workspace"].get("allowed_hosts"), proxy_setup=proxy_setup)
                 check_interrupted()
                 settings_json = None
                 if statusline and claude_session.needs_statusline(root):
