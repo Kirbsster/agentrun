@@ -10,7 +10,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import attempts, policy, processes
+from . import attempts, policy, processes, quota, records
 
 
 def wait_for_dispatch(repo, job, queue_id, *, clock=time.time, sleep=time.sleep):
@@ -74,6 +74,55 @@ def execute(repo, attempt):
     return 125
 
 
+class StreamQuota:
+    """Feed a Claude worker's rate_limit_event lines into the quota store while it runs."""
+
+    def __init__(self, repo, db, row, started=None):
+        self.repo, self.db, self.attempt = repo, db, row["id"]
+        self.account, self.reserve = row["account"], row["reserve"]
+        self.path = attempts.private_directory(repo, row["id"]) / "stdout.jsonl"
+        self.offset, self.partial = 0, b""
+        self.pending = bool(json.loads(row["profile"]).get("quota_provisional"))
+        self.started = time.monotonic() if started is None else started
+
+    def poll(self, *, enforce=True):
+        try:
+            with self.path.open("rb") as stream:
+                stream.seek(self.offset)
+                data = stream.read(1_048_576)
+            self.offset += len(data)
+            *lines, self.partial = (self.partial + data).split(b"\n")
+            if len(self.partial) > quota.MAX_FRAME:
+                self.partial = b""
+            for line in lines:
+                self.line(line, enforce)
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f"agentrun supervisor: quota capture failed: {error}", file=sys.stderr)
+
+    def line(self, line, enforce):
+        if b"rate_limit_event" not in line:
+            return
+        try:
+            event = quota.capture_stream_event(line, self.account)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f"agentrun supervisor: quota capture failed: {error}", file=sys.stderr)
+            return
+        if event is None or not self.pending:
+            return
+        self.pending = False
+        if not enforce or time.monotonic() - self.started > attempts.PROVISIONAL_SECONDS:
+            return
+        reason = attempts.stream_refusal(event, policy.shared(), self.reserve, self.account)
+        if reason and attempts.refuse_provisional(self.db, self.attempt, reason):
+            try:
+                records.emit(self.repo, "quota_refusal", self.attempt, attempts.item(self.db, self.attempt)["job"],
+                             provider="claude", reason=reason)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                print(f"agentrun supervisor: quota refusal not recorded: {error}", file=sys.stderr)
+
+
 def supervise(repo, attempt):
     with closing(attempts.connect()) as db:
         with db:
@@ -100,8 +149,16 @@ def supervise(repo, attempt):
 
         outcome = None
         escalates = None
+        watcher = None
+        try:
+            if attempts.item(db, attempt)["provider"] == "claude":
+                watcher = StreamQuota(repo, db, attempts.item(db, attempt))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            print(f"agentrun supervisor: quota capture disabled: {error}", file=sys.stderr)
         while proc.poll() is None:
             row = attempts.item(db, attempt)
+            if watcher is not None:
+                watcher.poll()
             if outcome is None:
                 if row["cancel_requested"]:
                     outcome = "cancelled"
@@ -117,6 +174,10 @@ def supervise(repo, attempt):
                 if not attempts.signal_worker(row, signal.SIGKILL):
                     proc.kill()
             time.sleep(0.15)
+        if watcher is not None:
+            watcher.poll(enforce=False)
+            if watcher.partial.strip():
+                watcher.line(watcher.partial, False)
         row = attempts.item(db, attempt)
         if outcome is None and row["cancel_requested"] and row["worker_pid"] is None:
             outcome = "cancelled"

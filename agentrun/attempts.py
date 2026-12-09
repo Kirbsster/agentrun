@@ -149,7 +149,48 @@ def headroom(provider, account, config, model=None):
     return window_headroom(quota_windows(provider, account, config, model))
 
 
-def admit(db, repo, provider, account, project_config, shared, readings, override, *, windows=(), now=None):
+PROVISIONAL_SECONDS = 120
+
+
+def refuse_provisional(db, attempt, reason):
+    """Record a quota refusal and request cancellation, as agentrun cancel does."""
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = item(db, attempt)
+        if row["state"] not in ACTIVE:
+            return False
+        profile = json.loads(row["profile"]) | {"quota_refusal": reason}
+        db.execute("UPDATE attempts SET profile = ?, cancel_requested = 1 WHERE id = ?",
+                   (project.json_text(profile), attempt))
+    return True
+
+
+def stream_refusal(event, shared, reserved, account):
+    """Explain why a worker's first rate_limit_event refuses a provisional attempt, or None."""
+    soft = policy.percentage(shared, "soft_used_percentage")
+    hard = policy.percentage(shared, "hard_used_percentage")
+    ceiling = min(hard, 100 - policy.percentage(shared, "claude_manager_reserve_percentage"))
+    details = []
+    if event["status"] != "allowed":
+        details.append(f"event status {event['status']}")
+    for name, window in event["windows"].items():
+        total = window["used_percentage"] + reserved
+        if total >= ceiling:
+            limit, limit_name = ceiling, "hard threshold or manager reserve"
+        elif total >= soft:
+            limit, limit_name = soft, "soft threshold"
+        else:
+            continue
+        reservation = f" + {reserved:g}% reserved" if reserved else ""
+        details.append(f"{name} {window['used_percentage']:g}% used{reservation} "
+                       f"meets or exceeds the {limit:g}% {limit_name}")
+    if not details:
+        return None
+    return f"Quota refused after start for claude account {account}. " + ", ".join(details)
+
+
+def admit(db, repo, provider, account, project_config, shared, readings, override, *, windows=(), now=None,
+          provisional=None):
     active = db.execute(
         f"SELECT repo, provider, account, reserve FROM attempts WHERE state IN {ACTIVE_SQL} "
         "UNION ALL SELECT repo, provider, account, reserve FROM interview_slots WHERE expires > ?",
@@ -176,6 +217,12 @@ def admit(db, repo, provider, account, project_config, shared, readings, overrid
     hard_limited = projected is not None and projected >= ceiling
     if hard_limited:
         reason = "Known quota usage exceeds the hard threshold or Claude manager reserve"
+    elif (provisional is not None and provider == "claude" and not override and not complete
+          and all(window["status"] in ("observed", "unknown", "stale") for window in windows)
+          and (projected is None or projected < soft)):
+        # Only unknown or stale readings block this attempt: admit it and check its first stream event.
+        provisional.append(True)
+        return estimated
     elif (not complete or (projected is not None and projected >= soft)) and not override:
         reason = "Quota unknown" if not windows else "Quota refused"
     else:
@@ -418,8 +465,11 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                     if dep["state"] != required:
                         raise ValueError(f"Dependency {dependency} must be {required} first")
             attempt_rows = db.execute("SELECT profile FROM attempts WHERE repo = ? AND job = ?", (str(repo), job)).fetchall()
-            escalations = sum(json.loads(entry["profile"]).get("mode") == "escalate" for entry in attempt_rows)
-            ordinary = len(attempt_rows) - escalations
+            # Attempts stopped by their first stream reading never consumed a limit.
+            counted = [json.loads(entry["profile"]) for entry in attempt_rows]
+            counted = [entry for entry in counted if not entry.get("quota_refusal")]
+            escalations = sum(entry.get("mode") == "escalate" for entry in counted)
+            ordinary = len(counted) - escalations
             if mode == "escalate":
                 escalation_limit = spec.get("escalation_limit")
                 if escalation_limit is None:
@@ -458,9 +508,10 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                         assumed.append({key: window[key] for key in ("window", "resets_at")})
                         window.update(status="observed", used_percentage=0)
             used, complete = window_headroom(windows)
+            provisional = None if handoff else []
             try:
                 reserved = admit(db, repo, provider, account, config, shared, (used, complete and not refresh_failed),
-                                 override, windows=windows, now=now)
+                                 override, windows=windows, now=now, provisional=provisional)
             except QuotaRefusal as error:
                 if when_quota_allows:
                     reset = min((reset for reset in error.resets if reset is not None and reset > now), default=None)
@@ -501,6 +552,8 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                                     prior_attempt=previous["id"] if previous else None, report_anchor=anchor, handoff=handoff)
             if assumed:
                 selected_profile["assumed_quota_resets"] = assumed
+            if provisional:
+                selected_profile["quota_provisional"] = True
             db.execute("""
                 INSERT INTO attempts (id, repo, job, provider, account, route, profile, brief_version,
                                       state, created, deadline, reserve, override_reason)
@@ -540,6 +593,7 @@ def summary(row):
           "brief_version": row["brief_version"],
           "mode": request.get("mode", "dispatch"), "prior_attempt": request.get("prior_attempt"),
           **({"assumed_quota_resets": request["assumed_quota_resets"]} if request.get("assumed_quota_resets") else {}),
+          **({"quota_refusal": request["quota_refusal"]} if request.get("quota_refusal") else {}),
           "needs_external_confirmation": row["state"] == "external" and
           (bool(row["cancel_requested"]) or row["deadline"] <= time.time())}
 
@@ -691,8 +745,13 @@ def collect(repo, job, *, reparse=False):
         if result["provider_error"] == "permission_or_auth":
             result["needs_human"] = "Check the worker's subscription login and permission profile."
         result["state"] = "returned" if good else "failed"
+        job_state = result["state"]
+        if request.get("quota_refusal"):
+            # The worker was stopped by its first quota reading, so the job can be dispatched again.
+            result.update(state="quota_refused", quota_refusal=request["quota_refusal"])
+            job_state = "claimed" if result["mode"] == "dispatch" else "failed"
         db.execute("UPDATE attempts SET result = ? WHERE id = ?", (project.json_text(result), row["id"]))
-        db.execute("UPDATE project.jobs SET state = ? WHERE id = ?", (result["state"], job))
+        db.execute("UPDATE project.jobs SET state = ? WHERE id = ?", (job_state, job))
         return result
 
 
