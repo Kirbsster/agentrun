@@ -339,6 +339,12 @@ The manager publishes privately using Claude's Artifact tools and records the re
 it from a workstation, forward the port over authenticated SSH, for example
 `ssh -L 8765:127.0.0.1:8765 user@host`. Artifact annotations and ingestion are Phase 2.
 
+While the server runs, it refreshes quota in the background for the configured Codex and
+Antigravity worker accounts. Set `workspace.quota_refresh_seconds` in `.agentrun/config.json`
+to change the interval. The default is 60 seconds, the minimum enabled interval is 30 seconds,
+and 0 disables automatic refresh. Refreshing starts no model turns. If a refresh fails, the last
+successful reading remains cached. Claude quota continues to arrive through its status line.
+
 The served view also has a read-only page for every job at `/jobs/<ID>`, reached from the
 "Open job page" link at the top of each job's dropdown. It shows everything `agentrun inspect`
 shows, laid out for reading: title, state, milestone, goal, scope, acceptance checks, docs,

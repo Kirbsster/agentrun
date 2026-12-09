@@ -6,6 +6,9 @@ import json
 import os
 import re
 import selectors
+import signal
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -21,6 +24,7 @@ GITHUB_PR = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pul
 QUOTA_THRESHOLDS = (
     "soft_used_percentage", "hard_used_percentage", "claude_manager_reserve_percentage",
 )
+QUOTA_REFRESH_TIMEOUT = 30
 
 
 def directory(repo):
@@ -1362,8 +1366,71 @@ def serve(repo, port, *, ready_fd=None, lifetime_fd=None):
         _serve(repo, port, ready, lifetime)
 
 
+def quota_refresh_interval(config):
+    interval = config.get("quota_refresh_seconds", 60)
+    if type(interval) is not int or (interval != 0 and interval < 30):
+        raise ValueError("workspace.quota_refresh_seconds must be 0 or an integer of at least 30")
+    return interval
+
+
+def refresh_worker_quota(provider, account, stopped):
+    # The quota command calls provider_quota.refresh. Isolate its process group
+    # so a deadline or workspace shutdown can also stop the provider CLI.
+    argv = [sys.executable, "-B", "-m", "agentrun", "quota", "--provider", provider,
+            "--account", account, "--refresh", "--json"]
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, start_new_session=True) as child:
+        deadline = time.monotonic() + QUOTA_REFRESH_TIMEOUT
+        try:
+            while not stopped.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return "timed out", None
+                try:
+                    output, _ = child.communicate(timeout=min(remaining, 0.1))
+                except subprocess.TimeoutExpired:
+                    continue
+                if child.returncode:
+                    # Provider errors may contain credentials or local paths.
+                    return "failed", (child.returncode, hashlib.sha256(output).digest())
+                return None
+        finally:
+            if child.returncode is None:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+
+
+def refresh_workspace_quota(workers, interval, stopped):
+    reported = set()
+    while not stopped.is_set():
+        started = time.monotonic()
+        for provider, account in workers:
+            if stopped.is_set():
+                return
+            try:
+                error = refresh_worker_quota(provider, account, stopped)
+            except OSError as exc:
+                error = ("could not start or read the quota command", exc.errno)
+            if error is not None and (provider, error) not in reported:
+                reported.add((provider, error))
+                print(f"Workspace {provider} quota refresh {error[0]}", file=sys.stderr)
+        delay = min(interval, threading.TIMEOUT_MAX) - (time.monotonic() - started)
+        stopped.wait(max(0, delay))
+
+
 def _serve(repo, port, ready, lifetime):
-    extra_hosts = read_settings(repo).get("allowed_hosts", [])
+    config = read_settings(repo)
+    refresh_interval = quota_refresh_interval(config)
+    workers_config = policy.settings(repo)["workers"] if refresh_interval else None
+    workers = [
+        (provider, entry.get("account", "default"))
+        for provider, entry in workers_config.items()
+        if provider in ("codex", "agy") and isinstance(entry, dict)
+    ] if isinstance(workers_config, dict) else []
+    extra_hosts = config.get("allowed_hosts", [])
     if not isinstance(extra_hosts, list) or any(
         not isinstance(host, str) or not host for host in extra_hosts
     ):
@@ -1429,7 +1496,14 @@ def _serve(repo, port, ready, lifetime):
                         return
 
         watcher = None
+        refresher = None
         try:
+            if workers:
+                refresher = threading.Thread(
+                    target=refresh_workspace_quota, args=(workers, refresh_interval, stopped),
+                    name="workspace-quota-refresh", daemon=True,
+                )
+                refresher.start()
             if lifetime is None:
                 server.serve_forever()
             else:
@@ -1443,5 +1517,7 @@ def _serve(repo, port, ready, lifetime):
             pass
         finally:
             stopped.set()
+            if refresher is not None and refresher.ident is not None:
+                refresher.join()
             if watcher is not None and watcher.ident is not None:
                 watcher.join()
