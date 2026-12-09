@@ -548,6 +548,22 @@ summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 
 .token-legend, .attempt-totals, .chart-note { font-size: .875rem; color: var(--muted); }
 .token-count { font: 650 .875rem var(--mono); color: var(--text); }
 .attempts-list > li { padding: .65rem; border: 1px solid var(--border); border-radius: .35rem; }
+.job-page-link { margin: .45rem 0; font-weight: 650; }
+.back-link { display: inline-block; margin-bottom: .75rem; font-weight: 650; }
+.job-page .panel + .panel, .job-page .workspace-grid + .panel, .job-page .panel + .workspace-grid { margin-top: 1rem; }
+.job-page .workspace-sidebar > .panel + .panel, .job-page .workspace-main > .panel + .panel { margin-top: 0; }
+.job-page .workspace-main { display: grid; gap: 1rem; }
+.job-header { border-top: 3px solid var(--model-colour); }
+.job-header h1 { margin-bottom: .6rem; }
+.job-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .3rem .9rem; margin: .5rem 0; }
+.job-facts dt { color: var(--muted); font-weight: 650; }
+.job-facts dd { margin: 0; }
+.job-page code { font: .875em var(--mono); }
+.text-block {
+  margin: .5rem 0; padding: .6rem; max-height: 40rem; overflow: auto; white-space: pre-wrap;
+  overflow-wrap: anywhere; font: .85rem var(--mono); background: var(--panel);
+  border: 1px solid var(--border); border-radius: .25rem;
+}
 @media (max-width: 52rem) {
   .quota-grid, .workspace-grid { grid-template-columns: minmax(0, 1fr); }
 }
@@ -685,7 +701,8 @@ def job_status(job, pr_number, working_elapsed):
     return "planned", "○", "Planned", "Prepare the brief"
 
 
-def render(data):
+def render(data, *, job_pages=False):
+    """Render the overview; job_pages links each dropdown to its live /jobs/<ID> page."""
     escape = html.escape
     cards, comparison, waiting = [], [], []
     models_by_provider = {}
@@ -736,6 +753,8 @@ def render(data):
         activity = f'<p>Latest attempt · {escape(job["attempt_state"])}</p>' if job["attempt_state"] else ""
         summary = f'<p class="job-description">{escape(job["summary"])}</p>' if job["summary"] else ""
         charts = f'<ul class="attempts-list" aria-label="Attempts">{"".join(history)}</ul>' if history else ""
+        page_link = (f'<p class="job-page-link"><a href="/jobs/{job_id}">Open job page</a></p>'
+                     if job_pages and project.JOB_ID.fullmatch(job["id"]) else "")
         cards.append(
             f'<details class="job-card" id="job-{job_id}"><summary>'
             f'<span class="job-title"><strong class="job-id">{job_id}</strong>{title}</span>'
@@ -743,7 +762,7 @@ def render(data):
             f'style="{style}"><span aria-hidden="true">{marker}</span> {status}</span>'
             f'<strong>{step}</strong></span><span class="job-meta">'
             f'{model_badge(provider, model)}{tokens}{elapsed_meta}{pr}</span></summary>'
-            f'<div class="details-body">{summary}{activity}{dependencies}{charts}</div></details>'
+            f'<div class="details-body">{page_link}{summary}{activity}{dependencies}{charts}</div></details>'
         )
     model_legend = {}
     for provider, models in models_by_provider.items():
@@ -822,6 +841,358 @@ def render(data):
 """
 
 
+REPLY_LINES = 200
+ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+JOB_PATH = re.compile(r"/jobs/([^/]*?)(\.json)?")
+
+
+def status_jobs(db):
+    with db:
+        db.execute("BEGIN")
+        jobs = project.status(db)["jobs"]
+        attempts.show_schedules(db, jobs)
+    return jobs
+
+
+def verification_report(db, job_id):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'verification' AND type = 'table'").fetchone():
+        return None
+    row = db.execute("SELECT report FROM verification WHERE job = ?", (job_id,)).fetchone()
+    return json.loads(row["report"]) if row else None
+
+
+def inspect(db, repo, job_id, jobs=None):
+    """Return the `agentrun inspect` record for one job without writing project state."""
+    jobs = status_jobs(db) if jobs is None else jobs
+    entry = next((job for job in jobs if job["id"] == job_id), None)
+    if entry is None:
+        raise ValueError(f"Unknown job {job_id}")
+    with closing(attempts.connect()) as shared:
+        row = attempts.latest(shared, Path(repo).resolve(), job_id)
+        if row is not None:
+            entry["attempt"] = attempts.summary(row)
+            entry["result"] = json.loads(row["result"]) if row["result"] else None
+    entry["verification"] = verification_report(db, job_id)
+    return entry
+
+
+def latest_brief(db, job_id):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'briefs' AND type = 'table'").fetchone():
+        return None
+    row = db.execute("SELECT version, content FROM briefs WHERE job_id = ? ORDER BY version DESC LIMIT 1",
+                     (job_id,)).fetchone()
+    return {"version": row["version"], "content": row["content"]} if row else None
+
+
+def _tail_text(path, limit):
+    with path.open("rb") as file:
+        end = file.seek(0, os.SEEK_END)
+        file.seek(max(0, end - limit))
+        return file.read().decode("utf-8", errors="replace")
+
+
+def reply_tail(repo, attempt_id, provider, lines=REPLY_LINES):
+    """Return the last lines of an attempt's worker reply, read only from its own log directory."""
+    if not isinstance(attempt_id, str) or not ATTEMPT_ID.fullmatch(attempt_id):
+        return None
+    root = Path(repo) / ".agentrun/logs"
+    directory = root / attempt_id
+    if root.is_symlink() or directory.is_symlink() or not directory.is_dir():
+        return None
+    content = None
+    reply, output = directory / "reply.txt", directory / "stdout.jsonl"
+    if provider == "codex" and reply.is_file() and not reply.is_symlink():
+        content = _tail_text(reply, 1 << 20)
+    elif provider in ("claude", "agy") and output.is_file() and not output.is_symlink():
+        for line in reversed(_tail_text(output, 4 << 20).splitlines()):
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or (event.get("type") or event.get("event")) != "result":
+                continue
+            if provider == "claude":
+                content = event.get("result")
+            else:
+                data = event.get("result")
+                content = (data if isinstance(data, dict) else event).get("response")
+            break
+    if not isinstance(content, str):
+        return None
+    return content.splitlines()[-lines:]
+
+
+def job_page_data(repo, job_id):
+    """Collect one job's inspect record plus page-only context, or None for an unknown ID."""
+    if not isinstance(job_id, str) or not project.JOB_ID.fullmatch(job_id):
+        return None
+    config = read_settings(repo)
+    with closing(project.open_state(repo)) as db:
+        jobs = status_jobs(db)
+        if not any(job["id"] == job_id for job in jobs):
+            return None
+        entry = inspect(db, repo, job_id, jobs)
+        history = project.route_history(db, job_id)
+        brief = latest_brief(db, job_id)
+    with closing(attempts.connect()) as shared:
+        rows = list(shared.execute(
+            "SELECT * FROM attempts WHERE repo = ? AND job = ? ORDER BY created, id",
+            (str(Path(repo).resolve()), job_id),
+        ))
+    attempt_rows = [{
+        "summary": attempts.summary(row),
+        "result": json.loads(row["result"]) if row["result"] else None,
+        "reply_tail": reply_tail(repo, row["id"], row["provider"]),
+    } for row in rows]
+    return {
+        "title": label(config.get("title"), "Agent Runner"), "job": entry,
+        "states": {job["id"]: job["state"] for job in jobs},
+        "dependants": [job["id"] for job in jobs if job_id in job["spec"].get("depends_on", [])],
+        "route_history": history, "brief": brief, "attempts": attempt_rows,
+    }
+
+
+def _value(value):
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, (dict, list)):
+        return f"<code>{html.escape(json.dumps(value, ensure_ascii=False, sort_keys=True))}</code>"
+    return html.escape(str(value))
+
+
+def _facts(pairs):
+    rows = "".join(f"<dt>{html.escape(str(name))}</dt><dd>{value}</dd>" for name, value in pairs)
+    return f'<dl class="job-facts">{rows}</dl>' if rows else "<p>None</p>"
+
+
+def _record(record, skip=()):
+    """Render every field of an untrusted record, escaping all keys and values."""
+    if not isinstance(record, dict):
+        return f"<p>{_value(record)}</p>"
+    return _facts((key, _value(value)) for key, value in record.items() if key not in skip)
+
+
+def _listing(values, code=False):
+    if not values:
+        return "<p>None</p>"
+    wrap = (lambda text: f"<code>{text}</code>") if code else (lambda text: text)
+    return "<ul>" + "".join(f"<li>{wrap(html.escape(str(value)))}</li>" for value in values) + "</ul>"
+
+
+def _stamp(seconds):
+    if not isinstance(seconds, (int, float)) or isinstance(seconds, bool):
+        return "—"
+    try:
+        instant = datetime.fromtimestamp(seconds, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return "—"
+    return f'<time datetime="{instant.isoformat()}">{instant:%Y-%m-%d %H:%M:%S UTC}</time>'
+
+
+def _job_links(ids, states):
+    if not ids:
+        return "<p>None</p>"
+    items = []
+    for key in ids:
+        name = html.escape(str(key))
+        link = (f'<a href="/jobs/{name}">{name}</a>' if isinstance(key, str) and project.JOB_ID.fullmatch(key)
+                else name)
+        state = states.get(key)
+        items.append(f"<li>{link}" + (f" · {html.escape(state)}" if state else "") + "</li>")
+    return "<ul>" + "".join(items) + "</ul>"
+
+
+def _text_block(lines_or_text, summary):
+    text = "\n".join(lines_or_text) if isinstance(lines_or_text, list) else lines_or_text
+    return (f'<details><summary>{summary}</summary>'
+            f'<pre class="text-block">{html.escape(text)}</pre></details>')
+
+
+def render_job_attempt(index, item, repo_route):
+    summary, result = item["summary"], item["result"] or {}
+    provider = label(summary.get("provider"))
+    model = label(result.get("model") or summary.get("requested_model") or repo_route.get("model"))
+    created, finished = summary.get("created"), summary.get("finished")
+    elapsed = (max(0, finished - created) if isinstance(finished, (int, float)) and isinstance(created, (int, float))
+               else None)
+    usage = normalized_usage(result.get("usage"))
+    chart = render_attempt(index, {"mode": label(summary.get("mode"), "dispatch"), "elapsed_seconds": elapsed},
+                           usage, provider, model)
+    reply = result.get("reply")
+    worker = (_record(reply) if isinstance(reply, dict)
+              else "<p>No parsed worker reply</p>" if item["result"] else "<p>Not collected</p>")
+    details = [
+        ("Attempt ID", _value(summary.get("id"))), ("State", _value(summary.get("state"))),
+        ("Started", _stamp(created)), ("Finished", _stamp(finished)),
+        ("Elapsed", html.escape(elapsed_time(elapsed))), ("Deadline", _stamp(summary.get("deadline"))),
+    ]
+    details += [(key.replace("_", " ").capitalize(), _value(value)) for key, value in summary.items()
+                if key not in ("id", "job", "state", "created", "finished", "deadline")]
+    extra = (f'<h3>Timing and identity</h3>{_facts(details)}<h3>Worker status</h3>{worker}')
+    if item["result"]:
+        extra += f'<h3>Collection result</h3>{_record(result, skip=("reply", "usage"))}'
+    if item["reply_tail"] is not None:
+        count = len(item["reply_tail"])
+        extra += _text_block(item["reply_tail"], f"Worker reply · last {count} line{'s' if count != 1 else ''}")
+    return chart[:-len("</li>")] + extra + "</li>"
+
+
+def render_job(page):
+    escape = html.escape
+    job = page["job"]
+    spec = job["spec"]
+    key = escape(job["id"])
+    title = escape(label(spec.get("title"), job["id"], limit=1000))
+    route = job["route"] or {}
+    claim_record = job.get("claim") or {}
+    completion = job.get("completion") or {}
+    latest = job.get("attempt") or {}
+    verification = job.get("verification")
+    pr_url = (claim_record.get("pr") or {}).get("url") if isinstance(claim_record.get("pr"), dict) else None
+    safe_pr = isinstance(pr_url, str) and GITHUB_PR.fullmatch(pr_url)
+    pr_number = pr_url.rsplit("/", 1)[-1] if safe_pr else None
+    worker = latest.get("state") in attempts.ACTIVE
+    working_elapsed = elapsed_time(max(0, time.time() - latest["created"]) if worker else None)
+    status_job = {
+        "state": job["state"], "attempt_state": latest.get("state"),
+        "needs_external_confirmation": latest.get("needs_external_confirmation"),
+        "verification_failed": bool(verification and verification.get("status") == "fail"),
+        **({"dispatch_queue": job["dispatch_queue"]} if job.get("dispatch_queue") else {}),
+    }
+    group, marker, status, step = job_status(status_job, pr_number, working_elapsed)
+    provider, model = label(route.get("provider")), label(route.get("model"))
+    provider_class, style = model_style(provider, model)
+
+    overview = _facts([
+        ("State", escape(job["state"])), ("Milestone", _value(spec.get("milestone"))),
+        ("Type", _value(spec.get("type"))),
+    ])
+    extra_spec = [(name, _value(spec[name])) for name in sorted(spec) if name not in (
+        "id", "title", "type", "goal", "milestone", "scope", "summary", "depends_on", "may_touch", "leave_alone",
+        "docs", "acceptance", "required_tools", "complexity", *project.SCORED_FIELDS, "runtime_seconds",
+        "attempt_limit", "token_budget", "escalation_limit", "verification_profile",
+    )]
+    summary = (f'<h3>Summary</h3><p class="job-description">{escape(spec["summary"])}</p>'
+               if isinstance(spec.get("summary"), str) and spec["summary"].strip() else "")
+    specification = (
+        f'<section class="panel"><h2>Specification</h2>{overview}{summary}'
+        f'<h3>Goal</h3><p class="job-description">{escape(str(spec.get("goal", "")))}</p>'
+        f'<h3>Scope</h3><p class="job-description">{escape(str(spec.get("scope", "")))}</p>'
+        f'<h3>Acceptance checks</h3>{_listing(spec.get("acceptance"))}'
+        f'<h3>Docs</h3>{_listing(spec.get("docs"), code=True)}'
+        f'<h3>May touch</h3>{_listing(spec.get("may_touch"), code=True)}'
+        f'<h3>Leave alone</h3>{_listing(spec.get("leave_alone"), code=True)}'
+        f'<h3>Required tools</h3>{_listing(spec.get("required_tools"), code=True)}'
+        + (f'<h3>Other fields</h3>{_facts(extra_spec)}' if extra_spec else "") + '</section>'
+    )
+    dependencies = (
+        f'<section class="panel"><h2>Dependencies</h2>'
+        f'<h3>Depends on</h3>{_job_links(spec.get("depends_on", []), page["states"])}'
+        f'<h3>Depended on by</h3>{_job_links(page["dependants"], page["states"])}</section>'
+    )
+    scores = _facts((name.replace("_", " ").capitalize(), _value(spec.get(name)))
+                    for name in ("complexity", *project.SCORED_FIELDS))
+    limits = _facts((name.replace("_", " ").capitalize(), _value(spec.get(name))) for name in (
+        "runtime_seconds", "attempt_limit", "token_budget", "escalation_limit", "verification_profile"))
+    history = page["route_history"]
+    history_items = "".join(
+        f'<li>{model_badge(label(entry.get("provider")), label(entry.get("model")))} · '
+        f'{_value(entry.get("effort"))} · {_value(entry.get("source"))}'
+        f'<p class="job-description">{_value(entry.get("reason"))}</p></li>'
+        if isinstance(entry, dict) else f"<li>{_value(entry)}</li>" for entry in history
+    )
+    route_panel = (
+        f'<section class="panel"><h2>Route</h2>'
+        + (_facts([("Provider", _value(route.get("provider"))), ("Model", _value(route.get("model"))),
+                   ("Effort", _value(route.get("effort"))), ("Reason", _value(route.get("reason")))]
+                  + [(name.replace("_", " ").capitalize(), _value(value)) for name, value in route.items()
+                     if name not in ("provider", "model", "effort", "reason")])
+           if job["route"] else "<p>No route selected</p>")
+        + f'<h3>Route history</h3>{"<ol>" + history_items + "</ol>" if history_items else "<p>None</p>"}'
+        + '</section>'
+    )
+    queue = (f'<section class="panel"><h2>Scheduled dispatch</h2>{_record(job["dispatch_queue"])}</section>'
+             if job.get("dispatch_queue") else "")
+    if completion.get("merged_at"):
+        merge_state = f"Merged {escape(str(completion['merged_at']))}"
+    elif completion.get("accepted_at"):
+        merge_state = f"Report accepted {escape(str(completion['accepted_at']))}"
+    elif job["state"] == "ready":
+        merge_state = "Awaiting human merge"
+    elif job["state"] in ("merged", "accepted"):
+        merge_state = escape(job["state"].capitalize())
+    else:
+        merge_state = "Not merged"
+    pr_link = (f'<a href="{escape(pr_url)}">Pull request #{escape(pr_number)}</a>' if safe_pr
+               else "No pull request")
+    pr_panel = (f'<section class="panel"><h2>Pull request</h2>{_facts([("Pull request", pr_link), ("Merge state", merge_state)])}'
+                + (f'<h3>Completion</h3>{_record(completion)}' if completion else "") + '</section>')
+    claim_panel = (f'<section class="panel"><h2>Claim</h2>'
+                   + (_record(claim_record) if claim_record else "<p>Not claimed</p>") + '</section>')
+    attempt_items = [render_job_attempt(index, item, route) for index, item in enumerate(page["attempts"], 1)]
+    attempts_panel = (f'<section class="panel"><h2>Attempts</h2>'
+                      + (f'<ul class="attempts-list" aria-label="Attempts">{"".join(attempt_items)}</ul>'
+                         if attempt_items else "<p>No attempts</p>") + '</section>')
+    if verification:
+        tests = verification.get("tests") or []
+        test_items = "".join(
+            f'<li><strong>{_value(test.get("id"))}</strong> · {_value(test.get("status"))}'
+            f'{_record(test, skip=("id", "status"))}</li>' if isinstance(test, dict) else f"<li>{_value(test)}</li>"
+            for test in tests
+        )
+        verification_body = (_record(verification, skip=("tests",))
+                             + f'<h3>Tests</h3>{"<ul>" + test_items + "</ul>" if test_items else "<p>None</p>"}')
+    else:
+        verification_body = "<p>Not verified</p>"
+    verification_panel = f'<section class="panel"><h2>Verification</h2>{verification_body}</section>'
+    brief = page["brief"]
+    brief_panel = (f'<section class="panel"><h2>Latest brief</h2>'
+                   + (_text_block(brief["content"], f"Brief version {escape(str(brief['version']))}") if brief
+                      else "<p>No brief</p>") + '</section>')
+    page_title = escape(page["title"])
+    heading = f"{key}" + (f" · {title}" if title != key else "")
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>{heading} · {page_title}</title>
+<style>{WORKSPACE_STYLE}</style>
+</head>
+<body>
+<main class="job-page">
+<a class="back-link" href="/">← {page_title} overview</a>
+<section class="panel job-header model-colour {provider_class}" style="{style}">
+<h1>{heading}</h1>
+<p class="job-meta"><span class="badge job-status status-{group} model-colour {provider_class}" style="{style}"><span aria-hidden="true">{marker}</span> {status}</span>
+<strong>{step}</strong>{model_badge(provider, model)}<a href="/jobs/{key}.json">JSON</a></p>
+</section>
+<div class="workspace-grid">
+<div class="workspace-main">
+{specification}
+{dependencies}
+</div>
+<div class="workspace-sidebar">
+{route_panel}
+{queue}
+<section class="panel"><h2>Scores</h2>{scores}</section>
+<section class="panel"><h2>Limits</h2>{limits}</section>
+{claim_panel}
+{pr_panel}
+</div>
+</div>
+{attempts_panel}
+{verification_panel}
+{brief_panel}
+</main>
+</body>
+</html>
+"""
+
+
 def build(repo, *, data=None):
     data = snapshot(repo) if data is None else data
     path = directory(repo) / "index.html"
@@ -879,20 +1250,35 @@ def _serve(repo, port, ready, lifetime):
     build(repo)
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path not in ("/", "/index.html"):
+            # Only the overview and validated job pages exist; nothing else under .agentrun is served.
+            match = JOB_PATH.fullmatch(self.path)
+            job_id = match[1] if match and project.JOB_ID.fullmatch(match[1]) else None
+            if self.path not in ("/", "/index.html") and job_id is None:
                 self.send_error(404)
                 return
             host = self.headers.get("Host", "").split(":", 1)[0]
             if host not in allowed_hosts:
                 self.send_error(403)
                 return
+            content_type = "text/html; charset=utf-8"
             try:
-                body = render(state(repo, read_settings(repo))).encode()
+                if job_id is None:
+                    body = render(state(repo, read_settings(repo)), job_pages=True).encode()
+                else:
+                    page = job_page_data(repo, job_id)
+                    if page is None:
+                        self.send_error(404)
+                        return
+                    if match[2]:
+                        body = json.dumps(page["job"], allow_nan=False).encode()
+                        content_type = "application/json"
+                    else:
+                        body = render_job(page).encode()
             except Exception:
                 self.send_error(500)
                 return
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Length", str(len(body)))

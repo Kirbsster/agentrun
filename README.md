@@ -331,6 +331,20 @@ The manager publishes privately using Claude's Artifact tools and records the re
 it from a workstation, forward the port over authenticated SSH, for example
 `ssh -L 8765:127.0.0.1:8765 user@host`. Artifact annotations and ingestion are Phase 2.
 
+The served view also has a read-only page for every job at `/jobs/<ID>`, reached from the
+"Open job page" link at the top of each job's dropdown. It shows everything `agentrun inspect`
+shows, laid out for reading: title, state, milestone, goal, scope, acceptance checks, docs,
+`may_touch` and `leave_alone`, dependencies and dependants (linked to their pages), scores,
+limits, the route with its reason and history, the claim, each attempt (start, end, elapsed time,
+token usage, worker status, and the last 200 lines of the worker reply in a collapsed block),
+verification results, the pull request and merge state, and the latest brief in a collapsed block.
+`/jobs/<ID>.json` returns the same JSON as `agentrun inspect <ID> --json`. Pages are rendered on
+each request with `Cache-Control: no-store`, use the same Host allow-list and loopback binding as
+the overview, escape all spec text, briefs and worker replies, and return 404 for unknown or
+malformed IDs and for any other path. Job pages exist only in the served view: `agentrun workspace
+build` and `publish` keep writing the overview snapshot alone, without job-page links, because job
+pages contain private spec text and worker output.
+
 ## Verification and operating limits
 
 Run `python3 -m unittest discover -s tests -v` for the default suite. Provider and GitHub test
