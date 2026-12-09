@@ -423,15 +423,7 @@ def run(args):
             result = project.status(db)
             attempts.show_schedules(db, result["jobs"])
         if args.command == "inspect":
-            entry = next((job for job in result["jobs"] if job["id"] == args.job), None)
-            if entry is None:
-                raise ValueError(f"Unknown job {args.job}")
-            with closing(attempts.connect()) as shared:
-                row = attempts.latest(shared, args.repo.resolve(), args.job)
-                if row is not None:
-                    entry["attempt"] = attempts.summary(row)
-                    entry["result"] = json.loads(row["result"]) if row["result"] else None
-            entry["verification"] = verify.load_report(db, args.job)
+            entry = workspace.inspect(db, repo, args.job, result["jobs"])
             return entry, json.dumps(entry, indent=2)
         jobs = []
         for job in result["jobs"]:

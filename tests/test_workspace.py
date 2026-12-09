@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agentrun import attempts, project, quota, workspace
+from agentrun import attempts, cli, project, quota, verify, workspace
 
 
 AGY_USAGE = {
@@ -27,7 +27,7 @@ CODEX_USAGE = {
 }
 
 
-class WorkspaceTests(unittest.TestCase):
+class WorkspaceServerCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -94,6 +94,8 @@ class WorkspaceTests(unittest.TestCase):
         config["workspace"] = workspace_settings
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
+
+class WorkspaceTests(WorkspaceServerCase):
     def test_serve_reports_bound_port_and_stops_on_lifetime_eof(self):
         with contextlib.ExitStack() as stack:
             ready_read, ready_write = os.pipe()
@@ -325,6 +327,207 @@ class WorkspaceTests(unittest.TestCase):
         for text in ('<strong>Confirm the external session</strong>', '<strong>Review failure</strong>',
                      'id="issue-A1-handoff"', 'id="issue-A2-verification"'):
             self.assertIn(text, rendered)
+
+
+class JobPageTests(WorkspaceServerCase):
+    """Live /jobs/<ID> pages on a fixture with a planned, a running and a merged job."""
+
+    PR = "https://github.com/example/repo/pull/7"
+    HOSTILE = "<script>alert(\"x\")</script> it's <b>bold</b>"
+
+    def setUp(self):
+        super().setUp()
+        base = {"type": "code", "milestone": "M1", "may_touch": ["agentrun/workspace.py"]}
+        repo = str(self.repo.resolve())
+        with contextlib.closing(project.open_state(self.repo)) as db:
+            project.save_job(db, base | {
+                "id": "M1", "title": "Merged " + self.HOSTILE, "goal": "Goal " + self.HOSTILE,
+                "scope": "Scope " + self.HOSTILE, "acceptance": ["Check " + self.HOSTILE, "Second check"],
+                "docs": ["README.md"], "leave_alone": ["agentrun/project.py"], "complexity": 4, "risk": 2,
+                "token_budget": 5000, "escalation_limit": 1,
+            })
+            project.save_job(db, base | {"id": "R1", "title": "Running job", "goal": "Run", "scope": "Small",
+                                         "acceptance": ["Runs"], "depends_on": ["M1"]})
+            project.save_job(db, base | {"id": "P1", "title": "Planned job", "goal": "Plan", "scope": "Small",
+                                         "acceptance": ["Planned"], "depends_on": ["R1"]})
+            project.route(db, "M1", "codex", "gpt-6.2-astra", "low", "First choice")
+            project.route(db, "M1", "codex", "gpt-6.2-sol", "high", "Reason " + self.HOSTILE)
+            project.route(db, "R1", "claude", "haiku", "low", "Bounded change")
+            project.brief(db, "M1")
+            project.brief(db, "R1")
+        with contextlib.closing(project.open_state(self.repo)) as db, db:
+            verify.init_schema(db)
+            db.execute("CREATE TABLE IF NOT EXISTS job_claims (job_id TEXT PRIMARY KEY, details TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS completions (job TEXT PRIMARY KEY, details TEXT NOT NULL, "
+                       "cleanup_context TEXT)")
+            db.execute("UPDATE jobs SET state = 'merged' WHERE id = 'M1'")
+            db.execute("UPDATE jobs SET state = 'running' WHERE id = 'R1'")
+            for job, pr in (("M1", {"url": self.PR, "number": 7}), ("R1", None)):
+                db.execute("INSERT INTO job_claims VALUES (?, ?)", (job, json.dumps({
+                    "job": job, "worktree": f"/tmp/wt-{job}", "branch": f"claude/{job}", "base": "main",
+                    "head": "abc123", "pr": pr})))
+            db.execute("INSERT INTO completions VALUES ('M1', ?, '{}')", (json.dumps({
+                "job": "M1", "state": "merged", "merged_at": "2026-12-01T10:00:00Z"}),))
+            db.execute("INSERT INTO verification VALUES ('M1', ?)", (json.dumps({
+                "job": "M1", "status": "pass", "head": "abc123", "scope_violations": [],
+                "tests": [{"id": "unit", "status": "pass", "first": {"status": "pass", "exit_code": 0}}],
+            }),))
+        reply = [f"reply-line-{index:04}:" for index in range(1, 251)]
+        reply[-5] = "Worker said " + self.HOSTILE
+        log = self.repo / ".agentrun/logs/attempt-m1"
+        log.mkdir(parents=True)
+        (log / "reply.txt").write_text("\n".join(reply) + "\n", encoding="utf-8")
+        now = time.time()
+        result = {"usage": CODEX_USAGE, "model": "gpt-6.2-sol", "provider_error": None,
+                  "reply": {"COMMITS|PR": "abc123", "STATUS": "done " + self.HOSTILE,
+                            "TESTS": "unit 3 passed", "UNSURE": "none"}}
+        with contextlib.closing(attempts.connect()) as db, db:
+            insert = ("INSERT INTO attempts (id, repo, job, provider, account, route, profile, brief_version, "
+                      "state, created, deadline, reserve, finished, exit_code, result) "
+                      "VALUES (?, ?, ?, ?, 'test', ?, ?, 1, ?, ?, ?, 0, ?, ?, ?)")
+            db.execute(insert, ("attempt-m1", repo, "M1", "codex",
+                                json.dumps({"model": "gpt-6.2-sol", "effort": "high"}), json.dumps({"mode": "dispatch"}),
+                                "exited", now - 500, now + 7200, now - 418, 0, json.dumps(result)))
+            db.execute(insert, ("attempt-r1", repo, "R1", "claude",
+                                json.dumps({"model": "haiku", "effort": "low"}), json.dumps({"mode": "dispatch"}),
+                                "running", now - 30, now + 7200, None, None, None))
+
+    def _response(self, port, path, host="127.0.0.1"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", path, headers={"Host": host})
+            response = conn.getresponse()
+            return response.status, dict(response.getheaders()), response.read().decode("utf-8")
+        finally:
+            conn.close()
+
+    def test_job_pages_cover_planned_running_and_merged_jobs(self):
+        port = self._start_server()
+        pages = {}
+        for job in ("P1", "R1", "M1"):
+            status, headers, body = self._response(port, f"/jobs/{job}")
+            self.assertEqual(status, 200, job)
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertTrue(headers["Content-Type"].startswith("text/html"))
+            self.assertIn('<a class="back-link" href="/">', body)
+            pages[job] = body
+
+        planned = pages["P1"]
+        self.assertIn("No route selected", planned)
+        self.assertIn('<a href="/jobs/R1">R1</a> · running', planned)
+        self.assertIn("Not claimed", planned)
+        self.assertIn("No attempts", planned)
+        self.assertIn("No brief", planned)
+        self.assertIn("Prepare the brief", planned)
+
+        running = pages["R1"]
+        self.assertIn('<a href="/jobs/M1">M1</a> · merged', running.split("<h3>Depends on</h3>", 1)[1])
+        self.assertIn('<a href="/jobs/P1">P1</a> · planned', running.split("<h3>Depended on by</h3>", 1)[1])
+        self.assertIn("claude / haiku", running)
+        self.assertIn("Bounded change", running)
+        self.assertIn("Not collected", running)
+        self.assertIn("> Working</span>", running)
+
+        merged = pages["M1"]
+        spec_panel = merged.split("<h2>Specification</h2>", 1)[1].split("</section>", 1)[0]
+        for heading in ("Goal", "Scope", "Acceptance checks", "Docs", "May touch", "Leave alone"):
+            self.assertIn(f"<h3>{heading}</h3>", spec_panel)
+        self.assertIn("<li>Second check</li>", spec_panel)
+        self.assertIn("<li><code>README.md</code></li>", spec_panel)
+        self.assertIn("<li><code>agentrun/project.py</code></li>", spec_panel)
+        self.assertIn('<a href="/jobs/R1">R1</a>', merged.split("<h3>Depended on by</h3>", 1)[1])
+        self.assertIn("<dt>Complexity</dt><dd>4</dd>", merged)
+        self.assertIn("<dt>Risk</dt><dd>2</dd>", merged)
+        self.assertIn("<dt>Token budget</dt><dd>5000</dd>", merged)
+        self.assertIn("<dt>Attempt limit</dt><dd>1</dd>", merged)
+        route = merged.split("<h2>Route</h2>", 1)[1].split("</section>", 1)[0]
+        self.assertIn("<dt>Effort</dt><dd>high</dd>", route)
+        history = route.split("<h3>Route history</h3>", 1)[1]
+        self.assertEqual(history.count("<li>"), 2)
+        self.assertIn("First choice", history)
+        self.assertIn("codex / gpt-6.2-astra", history)
+        self.assertIn("<dt>branch</dt><dd>claude/M1</dd>", merged)
+        self.assertIn(f'<a href="{self.PR}">Pull request #7</a>', merged)
+        self.assertIn("Merged 2026-12-01T10:00:00Z", merged)
+        attempt = merged.split('aria-label="Attempts">', 1)[1].split("</ul>\n", 1)[0]
+        self.assertIn("Attempt 1 · dispatch", attempt)
+        self.assertIn("1m 22s elapsed", attempt)
+        self.assertIn('Normalized total <span class="token-count">1,117,938</span>', attempt)
+        self.assertIn("<dt>TESTS</dt><dd>unit 3 passed</dd>", attempt)
+        self.assertIn("<time datetime=", attempt)
+        verification = merged.split("<h2>Verification</h2>", 1)[1].split("</section>", 1)[0]
+        self.assertIn("<dt>status</dt><dd>pass</dd>", verification)
+        self.assertIn("<strong>unit</strong> · pass", verification)
+        brief = merged.split("<h2>Latest brief</h2>", 1)[1].split("</section>", 1)[0]
+        self.assertIn("<details><summary>Brief version 1</summary>", brief)
+        self.assertNotIn("<details open", merged)
+        self.assertIn("## Acceptance checks", brief)
+
+    def test_reply_tail_is_limited_and_collapsed(self):
+        page = workspace.render_job(workspace.job_page_data(self.repo.resolve(), "M1"))
+        block = page.split("<summary>Worker reply · last 200 lines</summary>", 1)[1].split("</details>", 1)[0]
+        self.assertTrue(block.startswith('<pre class="text-block">'))
+        self.assertIn("reply-line-0051:", block)
+        self.assertIn("reply-line-0250:", block)
+        self.assertNotIn("reply-line-0050:", block)
+
+    def test_untrusted_text_is_escaped(self):
+        page = workspace.render_job(workspace.job_page_data(self.repo.resolve(), "M1"))
+        self.assertNotIn("<script", page)
+        self.assertNotIn("<b>bold", page)
+        escaped = "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; it&#x27;s &lt;b&gt;bold&lt;/b&gt;"
+        for context in ("Merged ", "Goal ", "Scope ", "Check ", "Reason ", "Worker said ", "done "):
+            self.assertIn(context + escaped, page)
+
+    def test_unknown_malformed_and_traversal_paths_return_404(self):
+        port = self._start_server()
+        for path in ("/jobs/ZZ9", "/jobs/ZZ9.json", "/jobs/", "/jobs", "/jobs/-M1", "/jobs/M1/", "/jobs/M1/x",
+                     "/jobs/M1.html", "/jobs/M1.json/x", "/jobs/../config.json", "/jobs/..%2fconfig.json",
+                     "/jobs/%2e%2e", "/jobs/M1%00", "/../.agentrun/state.sqlite3", "/state.json",
+                     "/.agentrun/config.json", "/logs/attempt-m1/reply.txt", "/index.html?x=1", "/jobs/M1?x",
+                     "/workspace/index.html", "/jobs/M1/../../state.json"):
+            with self.subTest(path=path):
+                self.assertEqual(self._response(port, path)[0], 404)
+
+    def test_unlisted_host_is_refused_for_job_pages(self):
+        port = self._start_server()
+        for path in ("/jobs/M1", "/jobs/M1.json", "/"):
+            with self.subTest(path=path):
+                self.assertEqual(self._response(port, path, host="evil.example.test")[0], 403)
+                self.assertEqual(self._response(port, path, host="localhost:8765")[0], 200)
+
+    def test_job_json_matches_inspect(self):
+        port = self._start_server()
+        for job in ("P1", "R1", "M1"):
+            with self.subTest(job=job):
+                status, headers, body = self._response(port, f"/jobs/{job}.json")
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], "application/json")
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cli.main(["inspect", job, "--json", "--repo", str(self.repo)]), 0)
+                self.assertEqual(body, output.getvalue().rstrip("\n"))
+                self.assertEqual(json.loads(body)["id"], job)
+
+    def test_overview_links_each_dropdown_and_static_build_does_not(self):
+        port = self._start_server()
+        status, body = self._get(port)
+        self.assertEqual(status, 200)
+        for job in ("M1", "P1", "R1"):
+            with self.subTest(job=job):
+                summary, rest = body.split(f'id="job-{job}"><summary>', 1)[1].split("</summary>", 1)
+                self.assertNotIn("/jobs/", summary)
+                self.assertTrue(rest.startswith(
+                    f'<div class="details-body"><p class="job-page-link"><a href="/jobs/{job}">Open job page</a></p>'))
+        snapshot = workspace.state(self.repo, workspace.read_settings(self.repo))
+        linked, plain = workspace.render(snapshot, job_pages=True), workspace.render(snapshot)
+        self.assertEqual(re.sub(r'<p class="job-page-link"><a href="/jobs/[^"]+">Open job page</a></p>', "", linked),
+                         plain)
+        built = workspace.build(self.repo)
+        static = Path(built["file"]).read_text(encoding="utf-8")
+        self.assertNotIn("/jobs/", static)
+        self.assertIn('id="job-M1"', static)
+        self.assertFalse((self.repo / ".agentrun/workspace/jobs").exists())
 
 
 class WorkspaceRenderTests(unittest.TestCase):
