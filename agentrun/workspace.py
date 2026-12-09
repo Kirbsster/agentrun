@@ -599,25 +599,19 @@ summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 
 }
 .quota-details { margin: 0 0 1rem; }
 .quota-details[open] > summary { border-bottom: 1px solid var(--border); margin-bottom: .75rem; }
-.quota-summary { display: flex; flex-wrap: nowrap; gap: .5rem 1.5rem; align-items: center; font-weight: 500; }
-.quota-provider { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: .6rem;
-  --model-colour: hsl(var(--provider-hue) 70% 40%); }
-.quota-name { color: var(--model-colour); }
-.quota-mini { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: .3rem; font-size: .8rem; }
-.quota-mini .quota-track { flex: 1 1 2rem; min-width: 1.5rem; height: .6rem; margin: 0; }
+.quota-summary { display: flex; flex-direction: column; align-items: stretch; gap: .6rem; font-weight: 500; }
+.quota-provider { display: flex; flex: 0 0 auto; width: 100%; min-width: 0; flex-wrap: wrap; align-items: center;
+  gap: .25rem .9rem; --model-colour: hsl(var(--provider-hue) 70% 40%); }
+.quota-name { flex: 1 0 100%; color: var(--model-colour); }
+.quota-mini { display: flex; flex: 1 1 12rem; min-width: 0; flex-wrap: wrap; align-items: center;
+  gap: .1rem .3rem; font-size: .8rem; }
+.quota-mini .quota-track { flex: 1 1 4rem; min-width: 4rem; height: .6rem; margin: 0; }
 .quota-mini .quota-status { font-size: .75rem; }
 .quota-mini .quota-caption, .quota-mini strong, .quota-mini .quota-status, .quota-name { white-space: nowrap; }
 .job-group h3 { margin-top: 1rem; }
 .job-group-empty { color: var(--muted); }
 .jobs-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
 .jobs-heading h2 { margin: 0 0 .85rem; }
-@media (max-width: 80rem) {
-  .quota-summary { flex-direction: column; align-items: stretch; gap: .6rem; }
-  .quota-provider { flex: 0 0 auto; width: 100%; flex-wrap: wrap; gap: .25rem .9rem; }
-  .quota-name { flex: 1 0 100%; }
-  .quota-mini { flex: 1 1 12rem; flex-wrap: wrap; row-gap: .1rem; }
-  .quota-mini .quota-track { flex: 1 1 4rem; min-width: 4rem; }
-}
 @media (max-width: 26rem) {
   .quota-mini { flex-basis: 100%; }
 }
