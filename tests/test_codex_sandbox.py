@@ -79,6 +79,42 @@ def _permission_override_argv(command):
 
 
 class CodexSandboxCommandTests(unittest.TestCase):
+    def test_network_opt_in_preserves_sandbox_arguments(self):
+        worktree = Path("/worktree")
+        git_dir = "/repo/.git/worktrees/worktree"
+        common = "/repo/.git"
+        for allow_git, network_key in (
+            (False, "sandbox_workspace_write.network_access"),
+            (True, f"permissions.{adapters.CODEX_WORKTREE_GIT_PROFILE}.network.enabled"),
+        ):
+            for kind in ("code", "review"):
+                with self.subTest(allow_git=allow_git, kind=kind):
+                    profile = {"allow_git_metadata": allow_git}
+
+                    def command(settings):
+                        return adapters.command(
+                            ROUTE, worktree, worktree, "prompt", kind,
+                            profile | settings, common, git_dir=git_dir,
+                        )
+
+                    baseline = command({})
+                    self.assertEqual(command({"network": False}), baseline)
+                    enabled = command({"network": True})
+                    if kind == "code":
+                        self.assertIs(_parse_override_map(enabled)[network_key], True)
+                        index = enabled.index(f"{network_key}=true")
+                        self.assertEqual(enabled[index - 1], "-c")
+                        self.assertEqual(enabled[:index - 1] + enabled[index + 1:], baseline)
+                        if allow_git:
+                            self.assert_worktree_git_profile(enabled, (git_dir, common))
+                    else:
+                        self.assertEqual(enabled, baseline)
+
+    def test_network_must_be_boolean(self):
+        for value in (None, 0, 1, "true", [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, r"workers\.codex\.network"):
+                adapters.command(ROUTE, Path("/worktree"), Path("/logs"), "prompt", "code", {"network": value})
+
     def assert_worktree_git_profile(self, command, expected_paths, *, session=None):
         self.assertEqual(command[:5], ["codex", "-a", "never", "exec", "--ignore-user-config"])
         self.assertNotIn("-s", command)
@@ -248,12 +284,95 @@ class CodexSandboxCommandTests(unittest.TestCase):
 
 
 class LiveCodexSandboxTests(unittest.TestCase):
-    def test_live_codex_sandbox_stages_and_commits_in_linked_worktree(self):
+    def setUp(self):
         if os.environ.get("AGENTRUN_LIVE_CODEX_SANDBOX") != "1":
             self.skipTest("requires AGENTRUN_LIVE_CODEX_SANDBOX=1")
         if shutil.which("codex") is None:
             self.skipTest("requires codex CLI on PATH")
 
+    def run_network_sandboxes(self, script, *script_args):
+        with tempfile.TemporaryDirectory(prefix="agentrun-live-codex-network-") as temp:
+            root = Path(temp)
+            _, worktree, git_dir, common_dir = _create_linked_worktree(root)
+            codex_home = root / "codex-home"
+            codex_home.mkdir()
+            for allow_git in (False, True):
+                with self.subTest(allow_git_metadata=allow_git):
+                    generated = adapters.command(
+                        ROUTE, worktree, root, "unused prompt", "code",
+                        {"allow_git_metadata": allow_git, "network": True}, common_dir, git_dir=git_dir,
+                    )
+                    if allow_git:
+                        sandbox_args = [
+                            "-C", str(worktree), "-P", _parse_override_map(generated)["default_permissions"],
+                            *_permission_override_argv(generated),
+                        ]
+                    else:
+                        start = generated.index("-s")
+                        sandbox_args = ["-c", f"sandbox_mode={generated[start + 1]}",
+                                        *generated[start + 2:generated.index("-m")]]
+                    result = subprocess.run(
+                        ["codex", "sandbox", *sandbox_args,
+                         "--", "python3", "-B", "-c", script, *script_args],
+                        cwd=worktree, env=dict(os.environ, CODEX_HOME=str(codex_home)),
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+    def test_live_codex_sandbox_loopback_socket(self):
+        self.run_network_sandboxes("""\
+import socket
+
+with socket.socket() as server:
+    server.bind(("127.0.0.1", 0))
+    server.listen()
+    server.settimeout(5)
+    with socket.create_connection(server.getsockname(), timeout=5) as client:
+        connection, _ = server.accept()
+        with connection:
+            connection.sendall(b"ok")
+            assert client.recv(2, socket.MSG_WAITALL) == b"ok"
+""")
+
+    def test_live_codex_sandbox_headless_chromium(self):
+        cache = Path.home() / ".cache/ms-playwright"
+        chromium = next((path for path in sorted(cache.glob("chromium-*/chrome-linux*/chrome"), reverse=True)
+                         if path.is_file() and os.access(path, os.X_OK)), None)
+        if chromium is None:
+            self.skipTest("requires Playwright Chromium in ~/.cache/ms-playwright")
+        self.run_network_sandboxes("""\
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+marker = "agentrun-loopback-browser-check"
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(f"<p>{marker}</p>".encode())
+
+with HTTPServer(("127.0.0.1", 0), Handler) as server, tempfile.TemporaryDirectory(dir=".") as profile:
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = subprocess.run(
+            [sys.argv[1], "--headless", "--no-sandbox", "--disable-dev-shm-usage",
+             "--disable-background-networking", "--no-proxy-server", "--no-first-run",
+             f"--user-data-dir={profile}", "--dump-dom", f"http://127.0.0.1:{server.server_port}/"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0 and marker in result.stdout, result.stderr + result.stdout
+    finally:
+        server.shutdown()
+        thread.join()
+""", str(chromium))
+
+    def test_live_codex_sandbox_stages_and_commits_in_linked_worktree(self):
         branch = "codex/live-sandbox-check"
         with tempfile.TemporaryDirectory(prefix="agentrun-live-codex-sandbox-") as temp:
             root = Path(temp)
