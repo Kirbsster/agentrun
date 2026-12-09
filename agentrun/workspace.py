@@ -102,6 +102,7 @@ def state(repo, config):
             status = project.status(db)
             attempts.show_schedules(db, status["jobs"])
         completion_dates = {}
+        completion_times = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'completions' AND type = 'table'").fetchone():
             for row in db.execute("SELECT job, details FROM completions"):
                 details = json.loads(row["details"])
@@ -111,6 +112,7 @@ def state(repo, config):
                         recorded = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
                         if recorded.tzinfo is not None:
                             completion_dates[row["job"]] = recorded.astimezone(timezone.utc).date().isoformat()
+                            completion_times[row["job"]] = recorded.timestamp()
                     except ValueError:
                         continue
         outstanding_feedback = feedback.items(db)
@@ -187,6 +189,8 @@ def state(repo, config):
                 "verification_failed": bool(checks and checks["status"] == "fail"),
                 "attempt_measurements": measurements,
             })
+            if key in completion_times and job["state"] in ("merged", "accepted"):
+                jobs[-1]["completed_at"] = completion_times[key]
             if entry := job.get("dispatch_queue"):
                 jobs[-1]["dispatch_queue"] = {key: entry[key] for key in ("state", "reason", "start_at")}
                 if entry["state"] == "failed":
@@ -327,11 +331,36 @@ def quota_bar(name, row, soft, hard, reserve):
     )
 
 
+QUOTA_PROVIDERS = (("codex", "Codex"), ("claude", "Claude"), ("agy", "Antigravity"))
+
+
+def quota_glance(provider, name, windows, soft, hard):
+    parts = []
+    for index, caption in enumerate(("5-hour", "Weekly")):
+        status, used, _ = quota_reading(quota_window(provider, windows, index))
+        level, fill, amount = "", "", "—%"
+        shown = "unknown" if status == "unknown" else status
+        if used is not None:
+            level = "hard" if used >= hard else "soft" if used >= soft else "below-soft"
+            fill = f'<span class="quota-fill" style="width:{used:g}%"></span>'
+            amount = f"{used:g}%"
+            if status == "observed":
+                shown = {"hard": "hard", "soft": "soft"}.get(level, "ok")
+        elif status == "observed":
+            shown = "unknown"
+        parts.append(
+            f'<span class="quota-mini"><span>{caption}</span>'
+            f'<span class="quota-track {status}{f" {level}" if level else ""}" aria-hidden="true">{fill}</span>'
+            f'<strong>{amount}</strong> <span class="quota-status {status}">{shown}</span></span>')
+    return (f'<span class="quota-provider provider-{provider}"><strong class="quota-name">{name}</strong>'
+            f'{"".join(parts)}</span>')
+
+
 def render_quota(data, model_legend=None):
     thresholds = policy.DEFAULT_SHARED | data.get("quota_thresholds", {})
     soft, hard, manager = (policy.percentage(thresholds, key) for key in QUOTA_THRESHOLDS)
     panels = []
-    for provider, name in (("codex", "Codex"), ("claude", "Claude"), ("agy", "Antigravity")):
+    for provider, name in QUOTA_PROVIDERS:
         windows = data["quota"].get(provider, [])
         short, weekly = (quota_window(provider, windows, index) for index in range(2))
         reserve = 100 - manager if provider == "claude" else None
@@ -357,7 +386,11 @@ def render_quota(data, model_legend=None):
             f'<div class="quota-key"><span class="key key-soft">Soft {soft:g}%</span>'
             f'<span class="key key-hard">Hard {hard:g}%</span>{reserve_key}</div>{pools}{models}</article>'
         )
-    return '<section aria-label="Quota"><div class="quota-grid">' + "".join(panels) + '</div></section>'
+    glance = "".join(quota_glance(provider, name, data["quota"].get(provider, []), soft, hard)
+                     for provider, name in QUOTA_PROVIDERS)
+    return ('<section aria-label="Quota"><details class="quota-details">'
+            f'<summary><span class="quota-summary">{glance}</span></summary>'
+            '<div class="quota-grid">' + "".join(panels) + '</div></details></section>')
 
 
 WORKSPACE_STYLE = """
@@ -564,6 +597,22 @@ summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 
   overflow-wrap: anywhere; font: .85rem var(--mono); background: var(--panel);
   border: 1px solid var(--border); border-radius: .25rem;
 }
+.quota-details { margin: 0 0 1rem; }
+.quota-details[open] > summary { border-bottom: 1px solid var(--border); margin-bottom: .75rem; }
+.quota-summary { display: flex; flex-wrap: nowrap; gap: .5rem 1.5rem; align-items: center; font-weight: 500; }
+.quota-provider { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: .6rem;
+  --model-colour: hsl(var(--provider-hue) 70% 40%); }
+.quota-name { color: var(--model-colour); }
+.quota-mini { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: .3rem; font-size: .8rem; }
+.quota-mini .quota-track { flex: 1 1 2rem; min-width: 1.5rem; height: .6rem; margin: 0; }
+.quota-mini .quota-status { font-size: .75rem; }
+.job-group h3 { margin-top: 1rem; }
+.job-group-empty { color: var(--muted); }
+.jobs-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
+.jobs-heading h2 { margin: 0 0 .85rem; }
+@media (max-width: 52rem) {
+  .quota-summary, .quota-provider { flex-wrap: wrap; }
+}
 @media (max-width: 52rem) {
   .quota-grid, .workspace-grid { grid-template-columns: minmax(0, 1fr); }
 }
@@ -644,7 +693,7 @@ def render_attempt(index, attempt, usage, provider, model):
             + (f'<p class="attempt-totals">{summary}</p>' if summary else '') + '</li>')
 
 
-def render_comparison(rows):
+def render_comparison(rows, base=""):
     if not rows:
         return ""
     maximum = max(sum(counts.values()) for _, counts, _ in rows)
@@ -663,7 +712,7 @@ def render_comparison(rows):
         amount = f"{sum(counts.values()):,}" if counts else "Total unknown"
         if used_reported_total:
             amount += " †"
-        bars.append(f'<li><div class="comparison-label"><a href="#job-{job_id}">{job_id}</a>{"".join(models)}'
+        bars.append(f'<li><div class="comparison-label"><a href="{base}#job-{job_id}">{job_id}</a>{"".join(models)}'
                     f'<span class="comparison-value">{amount}</span></div>'
                     f'<div class="token-track" aria-hidden="true">{"".join(fills)}</div></li>')
     fallback_key = (' <span>† Includes provider-reported totals where a breakdown was unavailable.</span>'
@@ -701,10 +750,94 @@ def job_status(job, pr_number, working_elapsed):
     return "planned", "○", "Planned", "Prepare the brief"
 
 
-def render(data, *, job_pages=False):
-    """Render the overview; job_pages links each dropdown to its live /jobs/<ID> page."""
+GROUPS = (("needs", "Needs you"), ("working", "Working"), ("next", "Up next"), ("done", "Done"))
+NEEDS_STATES = ("returned", "collected", "verified", "ready", "failed", "blocked")
+WORKING_STATES = ("claiming", "claimed", "queued", "running")
+
+
+def job_group(job):
+    """Place a job in an overview group using only the states state() produces."""
+    status = job["state"]
+    if status in ("merged", "accepted"):
+        return "done"
+    if job.get("needs_external_confirmation"):
+        return "needs"
+    queue = job.get("dispatch_queue", {})
+    if status in ("failed", "blocked") or job.get("verification_failed") or queue.get("state") == "failed":
+        return "needs"
+    if job.get("attempt_state") in attempts.ACTIVE:
+        return "working"
+    if status in NEEDS_STATES or status == "running":
+        return "needs"
+    if status in WORKING_STATES:
+        return "working"
+    return "next"
+
+
+def natural_key(value):
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.findall(r"\d+|\D+", value)]
+
+
+def render_groups(entries):
+    """entries: (job, card html) pairs; returns the grouped job sections."""
+    sections = []
+    if not entries:
+        return ""
+    for key, name in GROUPS:
+        members = [entry for entry in entries if job_group(entry[0]) == key]
+        if key == "done":
+            members.sort(key=lambda entry: natural_key(entry[0]["id"]))
+            members.sort(key=lambda entry: entry[0].get("completed_at") or 0, reverse=True)
+        else:
+            members.sort(key=lambda entry: natural_key(entry[0]["id"]))
+        if not members:
+            if key == "needs":
+                sections.append(f'<section class="job-group" id="group-needs"><h3>{name} · 0</h3>'
+                                '<p class="job-group-empty">Nothing needs you</p></section>')
+            continue
+        cards = "".join(card for _, card in members)
+        if key == "done":
+            sections.append(f'<details class="job-group" id="group-done"><summary>{name} · {len(members)}</summary>'
+                            f'{cards}</details>')
+        else:
+            sections.append(f'<section class="job-group" id="group-{key}"><h3>{name} · {len(members)}</h3>'
+                            f'{cards}</section>')
+    return "".join(sections)
+
+
+def render_page(title, body):
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>{title}</title>
+<style>{WORKSPACE_STYLE}</style>
+</head>
+<body>
+<main>
+{body}
+</main>
+</body>
+</html>
+"""
+
+
+def render_tokens(data):
+    """The token usage page: the per-job comparison alone."""
+    title = html.escape(data["title"])
+    comparison = job_cards(data)[2]
+    chart = render_comparison(comparison, "/") or "<p>No token usage recorded</p>"
+    return render_page(f"{title} · Token usage",
+                       f'<a class="back-link" href="/">Back to workspace</a>\n<h1>{title}</h1>\n'
+                       f'<section class="panel"><h2>Token usage</h2>{chart}</section>')
+
+
+def job_cards(data, *, job_pages=False):
     escape = html.escape
-    cards, comparison, waiting = [], [], []
+    cards, comparison = [], []
     models_by_provider = {}
     now = time.time()
 
@@ -743,8 +876,6 @@ def render(data, *, job_pages=False):
             elapsed = (f'Started <time datetime="{started.isoformat()}">{started:%H:%M UTC}</time>'
                        + (f" · {elapsed} in earlier attempts" if durations else ""))
         group, marker, status, step = job_status(job, pr_number, working_elapsed)
-        if group == "waiting":
-            waiting.append(f'<a href="#job-{job_id}">{escape(job["title"])}</a> · {step}' + (f' · {pr}' if pr else ""))
         provider_class, style = model_style(provider, model)
         elapsed_meta = (f'<span class="job-elapsed">{elapsed}</span>'
                         if worker or durations or group != "working" else "")
@@ -755,7 +886,7 @@ def render(data, *, job_pages=False):
         charts = f'<ul class="attempts-list" aria-label="Attempts">{"".join(history)}</ul>' if history else ""
         page_link = (f'<p class="job-page-link"><a href="/jobs/{job_id}">Open job page</a></p>'
                      if job_pages and project.JOB_ID.fullmatch(job["id"]) else "")
-        cards.append(
+        cards.append((job,
             f'<details class="job-card" id="job-{job_id}"><summary>'
             f'<span class="job-title"><strong class="job-id">{job_id}</strong>{title}</span>'
             f'<span class="job-meta"><span class="badge job-status status-{group} model-colour {provider_class}" '
@@ -763,7 +894,14 @@ def render(data, *, job_pages=False):
             f'<strong>{step}</strong></span><span class="job-meta">'
             f'{model_badge(provider, model)}{tokens}{elapsed_meta}{pr}</span></summary>'
             f'<div class="details-body">{page_link}{summary}{activity}{dependencies}{charts}</div></details>'
-        )
+        ))
+    return cards, models_by_provider, comparison
+
+
+def render(data, *, job_pages=False):
+    """Render the overview; job_pages links each dropdown to its live /jobs/<ID> page and /tokens."""
+    escape = html.escape
+    cards, models_by_provider, _ = job_cards(data, job_pages=job_pages)
     model_legend = {}
     for provider, models in models_by_provider.items():
         badges = "".join(f'<li>{model_badge(provider, model)}</li>' for model in sorted(models - {""}))
@@ -792,23 +930,9 @@ def render(data, *, job_pages=False):
     title = escape(data["title"])
     metrics = data["metrics"]
     percent = round(100 * data["complete"] / len(data["jobs"])) if data["jobs"] else 0
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>{title}</title>
-<style>{WORKSPACE_STYLE}</style>
-</head>
-<body>
-<main>
-<h1>{title}</h1>
+    tokens_link = '<a href="/tokens">Token usage</a>' if job_pages else ""
+    body = f"""<h1>{title}</h1>
 {render_quota(data, model_legend)}
-<section class="panel attention" aria-labelledby="attention-heading">
-<h2 id="attention-heading">Needs your attention</h2>
-{items(waiting) if waiting else "<p>Nothing needs you</p>"}
-</section>
 <section class="panel progress">
 <h2>Progress</h2>
 <p>{data["complete"]} of {len(data["jobs"])} jobs complete · {percent}%</p>
@@ -817,9 +941,8 @@ def render(data, *, job_pages=False):
 </section>
 <div class="workspace-grid">
 <section class="panel">
-<h2>Jobs</h2>
-{render_comparison(comparison)}
-{"".join(cards) or "<p>No jobs planned</p>"}
+<div class="jobs-heading"><h2>Jobs</h2>{tokens_link}</div>
+{render_groups(cards) or "<p>No jobs planned</p>"}
 </section>
 <div class="workspace-sidebar">
 <section class="panel"><h2>Active workers</h2>{workers}</section>
@@ -834,11 +957,8 @@ def render(data, *, job_pages=False):
 </section>
 </div>
 </div>
-{('<section class="panel designs"><h2>Designs</h2>' + designs + '</section>') if designs else ""}
-</main>
-</body>
-</html>
-"""
+{('<section class="panel designs"><h2>Designs</h2>' + designs + '</section>') if designs else ""}"""
+    return render_page(title, body)
 
 
 REPLY_LINES = 200
@@ -1253,7 +1373,7 @@ def _serve(repo, port, ready, lifetime):
             # Only the overview and validated job pages exist; nothing else under .agentrun is served.
             match = JOB_PATH.fullmatch(self.path)
             job_id = match[1] if match and project.JOB_ID.fullmatch(match[1]) else None
-            if self.path not in ("/", "/index.html") and job_id is None:
+            if self.path not in ("/", "/index.html", "/tokens") and job_id is None:
                 self.send_error(404)
                 return
             host = self.headers.get("Host", "").split(":", 1)[0]
@@ -1262,7 +1382,9 @@ def _serve(repo, port, ready, lifetime):
                 return
             content_type = "text/html; charset=utf-8"
             try:
-                if job_id is None:
+                if self.path == "/tokens":
+                    body = render_tokens(state(repo, read_settings(repo))).encode()
+                elif job_id is None:
                     body = render(state(repo, read_settings(repo)), job_pages=True).encode()
                 else:
                     page = job_page_data(repo, job_id)

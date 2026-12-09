@@ -345,6 +345,20 @@ malformed IDs and for any other path. Job pages exist only in the served view: `
 build` and `publish` keep writing the overview snapshot alone, without job-page links, because job
 pages contain private spec text and worker output.
 
+The overview keeps quota in one collapsed section at the top. Its summary shows, for each provider,
+the name in the provider colour with compact 5-hour and weekly bars, the percentage used and the
+status (ok, soft, hard or unknown), on one line on wide screens. Opening it shows the full quota
+panels. Jobs are grouped under headings with counts, each group in natural ID order (N2 before
+N10): **Needs you** (returned or running without an active attempt, verified, ready to merge,
+failed, blocked, verification failed, or a Claude handoff awaiting confirmation), **Working**
+(claimed, queued or running attempts), **Up next** (planned, briefed or routed, not yet claimed),
+and **Done** (merged or accepted, most recently completed first) as a collapsed section. Empty
+groups are omitted, except that "Needs you" says so when nothing needs attention. The per-job
+token comparison lives on its own page, `/tokens`, linked from the "Token usage" link beside the
+Jobs heading. It is rendered live on each request with the same Host allow-list, `no-store` cache
+header and escaping as job pages. The static snapshot from `agentrun workspace build` has no
+`/tokens` page and omits the link; job cards keep their own token totals.
+
 ## Verification and operating limits
 
 Run `python3 -m unittest discover -s tests -v` for the default suite. Provider and GitHub test
