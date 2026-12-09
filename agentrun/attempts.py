@@ -468,7 +468,7 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             else:
                 route_snapshot = json.loads(current["route"]) | {"cli_version": cli_version}
             runtime = spec["runtime_seconds"]
-            selected_profile = {key: profile[key] for key in ("allow_git_metadata", "allowed_tools", "commit_trailer")
+            selected_profile = {key: profile[key] for key in ("allow_git_metadata", "allowed_tools", "commit_trailer", "network")
                                 if key in profile}
             selected_profile.update(mode=mode, note=note, session=session, start_head=start_head,
                                     prior_attempt=previous["id"] if previous else None, report_anchor=anchor, handoff=handoff)

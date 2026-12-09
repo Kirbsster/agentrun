@@ -33,15 +33,18 @@ class DispatchQueueTests(unittest.TestCase):
         with closing(project.open_state(self.repo)) as db, db:
             db.execute("CREATE TABLE job_claims (job_id TEXT PRIMARY KEY, details TEXT NOT NULL)")
 
-    def write_config(self):
+    def write_config(self, **codex_settings):
         config = {"workers": {provider: {"subscription_only": True, "refresh_quota": False}
                               for provider in ("codex", "agy", "claude")}}
+        config["workers"]["codex"].update(codex_settings)
         (self.repo / ".agentrun/config.json").write_text(json.dumps(config))
 
-    def claim_job(self, job="A", provider="codex", *, dependencies=()):
+    def claim_job(self, job="A", provider="codex", *, dependencies=(), kind="investigation"):
         with closing(project.open_state(self.repo)) as db:
-            spec = {"id": job, "title": job, "type": "investigation", "goal": "Test",
+            spec = {"id": job, "title": job, "type": kind, "goal": "Test",
                     "milestone": "Test", "scope": "Test", "acceptance": ["Test"], "depends_on": list(dependencies)}
+            if kind == "code":
+                spec["may_touch"] = ["example.txt"]
             project.save_job(db, spec)
             project.route(db, job, provider, "model-1", "low", "Fixture")
             project.brief(db, job)
@@ -92,6 +95,19 @@ class DispatchQueueTests(unittest.TestCase):
         self.assertEqual(self.inspect()["state"], "running")
         self.assertEqual(attempts.workers(self.repo), [result])
         self.assertEqual(self.detach.call_args.args[0][-3], "supervise")
+
+    def test_codex_code_dispatch_passes_network_setting_to_command(self):
+        self.reading(("primary", 10, self.now + 60))
+        network_key = "sandbox_workspace_write.network_access"
+        for job, settings in (("DEFAULT", {}), ("NETWORK", {"network": True})):
+            with self.subTest(settings=settings):
+                self.write_config(**settings)
+                self.claim_job(job, kind="code")
+                attempt = self.send(job)
+                with closing(attempts.connect(self.repo)) as db, patch.object(attempts.claim, "git"):
+                    _, command = attempts.payload(self.repo, db, attempts.item(db, attempt["id"]))
+                network_overrides = [arg for arg in command if arg.startswith(f"{network_key}=")]
+                self.assertEqual(network_overrides, [f"{network_key}=true"] if settings else [])
 
     def test_requeues_at_the_earliest_blocking_reset_then_dispatches(self):
         self.claim_job()
