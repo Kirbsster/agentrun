@@ -343,13 +343,13 @@ def quota_glance(provider, name, windows, soft, hard):
         if used is not None:
             level = "hard" if used >= hard else "soft" if used >= soft else "below-soft"
             fill = f'<span class="quota-fill" style="width:{used:g}%"></span>'
-            amount = f"{used:g}%"
+            amount = f"{used:.0f}%"
             if status == "observed":
                 shown = {"hard": "hard", "soft": "soft"}.get(level, "ok")
         elif status == "observed":
             shown = "unknown"
         parts.append(
-            f'<span class="quota-mini"><span>{caption}</span>'
+            f'<span class="quota-mini"><span class="quota-caption">{caption}</span>'
             f'<span class="quota-track {status}{f" {level}" if level else ""}" aria-hidden="true">{fill}</span>'
             f'<strong>{amount}</strong> <span class="quota-status {status}">{shown}</span></span>')
     return (f'<span class="quota-provider provider-{provider}"><strong class="quota-name">{name}</strong>'
@@ -606,11 +606,12 @@ summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 
 .quota-mini { display: flex; flex: 1 1 0; min-width: 0; align-items: center; gap: .3rem; font-size: .8rem; }
 .quota-mini .quota-track { flex: 1 1 2rem; min-width: 1.5rem; height: .6rem; margin: 0; }
 .quota-mini .quota-status { font-size: .75rem; }
+.quota-mini .quota-caption, .quota-mini strong, .quota-mini .quota-status, .quota-name { white-space: nowrap; }
 .job-group h3 { margin-top: 1rem; }
 .job-group-empty { color: var(--muted); }
 .jobs-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
 .jobs-heading h2 { margin: 0 0 .85rem; }
-@media (max-width: 52rem) {
+@media (max-width: 80rem) {
   .quota-summary { flex-direction: column; align-items: stretch; gap: .6rem; }
   .quota-provider { flex: 0 0 auto; width: 100%; flex-wrap: wrap; gap: .25rem .9rem; }
   .quota-name { flex: 1 0 100%; }
