@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 from . import attempts, claim, dashboard, feedback, handoffs, interviews, lifecycle, processes, project
-from . import manager, provider_quota, quota, records, routing, session, verify, workspace
+from . import manager, policy, provider_quota, quota, records, routing, session, verify, workspace
 
 
 def add_command(subcommands, name, **kwargs):
@@ -162,9 +162,9 @@ def parse_args(argv):
     how.add_argument("--result", type=Path)
     how.add_argument("--stopped-confirmed", action="store_true")
 
-    quota_parser = add_command(commands, "quota")
-    quota_parser.add_argument("--provider", choices=project.PROVIDERS, default="claude")
-    quota_parser.add_argument("--account", default="default", help="Local account alias")
+    quota_parser = project_command("quota")
+    quota_parser.add_argument("--provider", choices=project.PROVIDERS)
+    quota_parser.add_argument("--account", help="Local account alias")
     quota_parser.add_argument("--max-age", type=int, default=1800, metavar="SECONDS")
     mode = quota_parser.add_mutually_exclusive_group()
     mode.add_argument("--capture-claude-statusline", action="store_true", help="Receive Claude Code JSON on stdin")
@@ -175,16 +175,18 @@ def parse_args(argv):
 
 
 def quota_command(args):
-    if (args.capture_claude_statusline or args.claude_settings) and args.provider != "claude":
+    provider = args.provider or "claude"
+    account = "default" if args.account is None else args.account
+    if (args.capture_claude_statusline or args.claude_settings) and provider != "claude":
         raise ValueError("Claude status-line options require the Claude provider")
     if args.max_age <= 0:
         raise ValueError("Maximum quota age must be positive")
     if args.capture_claude_statusline:
-        count = quota.capture(quota.read_frame(sys.stdin.buffer), args.account)
+        count = quota.capture(quota.read_frame(sys.stdin.buffer), account)
         return {"updated": count}, None
     if args.claude_settings:
         executable = session.agentrun_executable()
-        summary = quota.claude_settings_json(args.account, executable or "agentrun")
+        summary = quota.claude_settings_json(account, executable or "agentrun")
         settings = json.loads(summary)
         if executable is None:
             # Preserve the PATH-based callback when inspecting settings from a source checkout.
@@ -194,12 +196,25 @@ def quota_command(args):
             summary = json.dumps(settings, indent=2)
         return settings, summary
     if args.refresh:
-        provider_quota.refresh(args.provider, args.account)
-    if args.provider == "claude":
-        result = quota.status(args.account, args.max_age)
+        provider_quota.refresh(provider, account)
+    elif args.provider is None and args.account is None:
+        workers = policy.settings(args.repo)["workers"]
+        reports = [
+            quota_report(name, entry.get("account", "default"), args.max_age)
+            for name, entry in workers.items()
+            if name in project.PROVIDERS and isinstance(entry, dict)
+        ] if isinstance(workers, dict) else []
+        if reports:
+            return [result for result, _ in reports], "\n\n".join(summary for _, summary in reports)
+    return quota_report(provider, account, args.max_age)
+
+
+def quota_report(provider, account, max_age):
+    if provider == "claude":
+        result = quota.status(account, max_age)
     else:
-        result = provider_quota.status(args.provider, args.account, args.max_age)
-    rendered = [f"{args.provider} account {result['account']}"]
+        result = provider_quota.status(provider, account, max_age)
+    rendered = [f"{provider} account {result['account']}"]
     if not result["windows"]:
         rendered.append("Quota unknown")
 

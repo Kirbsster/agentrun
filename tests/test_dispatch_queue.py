@@ -262,8 +262,25 @@ class DispatchQueueTests(unittest.TestCase):
         cached = quota.status("default", 1800, now=self.now)["windows"][0]
         self.assertEqual((cached["status"], cached["used_percentage"]), ("expired", 100))
         self.claim_job("B", "claude")
-        with self.assertRaisesRegex(ValueError, "Quota unknown"):
+        with self.assertRaisesRegex(ValueError, "five_hour expired"):
             self.send("B")
+
+    def test_claude_quota_refusal_identifies_account_and_failing_windows(self):
+        (self.repo / ".agentrun/config.json").write_text(
+            '{"workers":{"claude":{"account":"pilot","subscription_only":true}}}')
+        (quota.quota_db().parent / "policy.json").write_text('{"soft_used_percentage": 70}')
+        self.claim_job(provider="claude")
+        weekly = {"used_percentage": 14, "resets_at": self.now + 7000}
+        quota.capture({"rate_limits": {"seven_day": weekly}}, "pilot", now=self.now)
+        self.advance(2000)
+        with self.assertRaisesRegex(attempts.QuotaRefusal,
+                                    r"claude account pilot.*five_hour unknown.*seven_day stale \(age 2000s\)"):
+            self.send()
+        quota.capture({"rate_limits": {"five_hour": {"used_percentage": 75, "resets_at": self.now + 600}}},
+                      "pilot", now=self.now)
+        with self.assertRaisesRegex(attempts.QuotaRefusal,
+                                    r"claude account pilot.*five_hour 75% used.*70% soft threshold.*seven_day stale"):
+            self.send()
 
     def test_new_claude_reading_takes_precedence(self):
         self.claim_job(provider="claude")

@@ -6,10 +6,11 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
-from agentrun import adapters, lifecycle, verify
+from agentrun import adapters, lifecycle, quota, verify
 from agentrun.provider_quota import agy_windows, codex_windows
 
 
@@ -95,6 +96,19 @@ class CliTests(unittest.TestCase):
             conn.execute("UPDATE claude_windows SET resets_at = ?", (now - 1,))
         self.assertEqual(self.run_cli(*report)["windows"][0]["status"], "expired")
 
+    def test_quota_lists_configured_worker_accounts(self):
+        self.run_cli("init", "--repo", str(self.workspace), "--json")
+        (self.workspace / ".agentrun/config.json").write_text(json.dumps({"workers": {
+            "claude": {"account": "pilot"},
+            "codex": {"account": "chat"},
+            "agy": {"account": "gemini"},
+        }}))
+        results = self.run_cli("quota", "--repo", str(self.workspace), "--json")
+        self.assertEqual([(row["provider"], row["account"]) for row in results],
+                         [("claude", "pilot"), ("codex", "chat"), ("agy", "gemini")])
+        self.assertEqual(self.run_cli("quota", "--repo", str(self.workspace), "--provider", "claude",
+                                      "--json")["account"], "default")
+
     def test_feedback_tracks_a_published_anchor_without_rendering_comment_text(self):
         repo = self.workspace
         self.run_cli("init", "--repo", str(repo), "--json")
@@ -120,6 +134,43 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("private fixture comment", Path(page["file"]).read_text())
         self.run_cli(*feedback, "resolve", row["id"], "--note", "Addressed locally", "--json")
         self.assertEqual(self.run_cli(*feedback, "list", "--json"), [])
+
+
+class ClaudeQuotaTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "quota.sqlite3"
+
+    def test_advancing_frame_confirms_an_unchanged_window_but_replay_does_not(self):
+        frame = {"rate_limits": {
+            "five_hour": {"used_percentage": 10, "resets_at": 15000},
+            "seven_day": {"used_percentage": 14, "resets_at": 50000},
+        }}
+        quota.capture(frame, "pilot", now=10000, path=self.path)
+        frame["rate_limits"]["five_hour"]["used_percentage"] = 11
+        quota.capture(frame, "pilot", now=13000, path=self.path)
+        weekly = quota.status("pilot", 1800, now=13016, path=self.path)["windows"][1]
+        self.assertEqual((weekly["status"], weekly["age_seconds"], weekly["first_seen_at"]),
+                         ("observed", 16, 10000))
+        self.assertEqual(quota.capture(frame, "pilot", now=14000, path=self.path), 0)
+        windows = quota.status("pilot", 1800, now=14801, path=self.path)["windows"]
+        self.assertEqual([(row["status"], row["age_seconds"]) for row in windows],
+                         [("stale", 1801), ("stale", 1801)])
+
+    def test_legacy_database_migrates_and_preserves_observations(self):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("""
+                CREATE TABLE claude_windows (
+                    account TEXT NOT NULL, window TEXT NOT NULL, used_percentage REAL NOT NULL,
+                    resets_at INTEGER NOT NULL, first_seen_at INTEGER NOT NULL,
+                    PRIMARY KEY (account, window)
+                )
+            """)
+            db.execute("INSERT INTO claude_windows VALUES ('pilot', 'seven_day', 14, 50000, 10000)")
+        weekly = quota.status("pilot", 1800, now=10030, path=self.path)["windows"][1]
+        self.assertEqual((weekly["used_percentage"], weekly["status"], weekly["age_seconds"]),
+                         (14, "observed", 30))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertIsNone(db.execute("SELECT confirmed_at FROM claude_windows").fetchone()[0])
 
 
 class ProviderQuotaTests(unittest.TestCase):

@@ -173,15 +173,42 @@ def admit(db, repo, provider, account, project_config, shared, readings, overrid
     reserved = estimated + sum(row["reserve"] for row in matching)
     projected = None if used is None else used + reserved
     ceiling = min(hard, 100 - manager) if manager else hard
-    if projected is not None and projected >= ceiling:
+    hard_limited = projected is not None and projected >= ceiling
+    if hard_limited:
         reason = "Known quota usage exceeds the hard threshold or Claude manager reserve"
     elif (not complete or (projected is not None and projected >= soft)) and not override:
-        reason = "Quota unknown, stale or above the soft threshold. Provide --override-quota with a reason."
+        reason = "Quota unknown" if not windows else "Quota refused"
     else:
         return estimated
     threshold = ceiling if override else min(soft, ceiling)
     resets = [window.get("resets_at") for window in windows
               if window["status"] != "observed" or window["used_percentage"] + reserved >= threshold]
+    details = []
+    for window in windows:
+        name = window["window"]
+        if "pool" in window:
+            name = f"{window['pool']} / {name}"
+        state = window["status"]
+        if state == "stale":
+            details.append(f"{name} stale (age {window['age_seconds']:g}s)")
+        elif state != "observed":
+            details.append(f"{name} {state}")
+        else:
+            usage = window["used_percentage"]
+            total = usage + reserved
+            if total >= ceiling:
+                limit, limit_name = ceiling, "hard threshold or manager reserve"
+            elif not override and total >= soft:
+                limit, limit_name = soft, "soft threshold"
+            else:
+                continue
+            reservation = f" + {reserved:g}% reserved" if reserved else ""
+            details.append(f"{name} {usage:g}% used{reservation} meets or exceeds the {limit:g}% {limit_name}")
+    reason += f" for {provider} account {account}"
+    if details:
+        reason += ". " + ", ".join(details)
+    if not hard_limited:
+        reason += ". Provide --override-quota with a reason."
     raise QuotaRefusal(reason, resets)
 
 

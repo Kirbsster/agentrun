@@ -49,9 +49,17 @@ def connect(path):
             used_percentage REAL NOT NULL,
             resets_at INTEGER NOT NULL,
             first_seen_at INTEGER NOT NULL,
+            confirmed_at INTEGER,
             PRIMARY KEY (account, window)
         )
     """)
+    columns = "PRAGMA table_info(claude_windows)"
+    if not any(row["name"] == "confirmed_at" for row in db.execute(columns)):
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            # Another process may have migrated the table while we waited for the write lock.
+            if not any(row["name"] == "confirmed_at" for row in db.execute(columns)):
+                db.execute("ALTER TABLE claude_windows ADD COLUMN confirmed_at INTEGER")
     db.execute("""
         CREATE TABLE IF NOT EXISTS provider_quota (
             provider TEXT NOT NULL,
@@ -96,21 +104,31 @@ def capture(frame, account, *, now=None, path=None):
             or not now < resets_at <= now + 31 * 86400
         ):
             continue
-        windows.append((account, name, used, resets_at, now))
+        windows.append({"account": account, "window": name, "used": used, "reset": resets_at, "seen": now})
 
     if not windows:
         return 0
     with closing(connect(path or quota_db())) as db, db:
-        db.executemany("""
-            INSERT INTO claude_windows VALUES (?, ?, ?, ?, ?)
+        upsert = """
+            INSERT INTO claude_windows (account, window, used_percentage, resets_at, first_seen_at)
+            VALUES (:account, :window, :used, :reset, :seen)
             ON CONFLICT(account, window) DO UPDATE SET
                 used_percentage = excluded.used_percentage,
                 resets_at = excluded.resets_at,
-                first_seen_at = excluded.first_seen_at
+                first_seen_at = excluded.first_seen_at,
+                confirmed_at = NULL
             WHERE excluded.resets_at > claude_windows.resets_at
                OR (excluded.resets_at = claude_windows.resets_at
                    AND excluded.used_percentage > claude_windows.used_percentage)
-        """, windows)
+        """
+        unchanged = [window for window in windows if not db.execute(upsert, window).rowcount]
+        if db.total_changes:
+            db.executemany("""
+                UPDATE claude_windows SET confirmed_at = :seen
+                WHERE account = :account AND window = :window
+                  AND used_percentage = :used AND resets_at = :reset
+                  AND :seen > max(first_seen_at, coalesce(confirmed_at, first_seen_at))
+            """, unchanged)
         return db.total_changes
 
 
@@ -130,7 +148,10 @@ def status(account, max_age, *, now=None, path=None):
         if row is None:
             result.append({"window": name, "status": "unknown"})
             continue
-        age = max(0, now - row["first_seen_at"])
+        latest = row["first_seen_at"]
+        if row["confirmed_at"] is not None:
+            latest = max(latest, row["confirmed_at"])
+        age = max(0, now - latest)
         state = "expired" if now >= row["resets_at"] else "stale" if age >= max_age else "observed"
         result.append({
             "window": name,
