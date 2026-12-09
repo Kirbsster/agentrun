@@ -97,7 +97,10 @@ def state(repo, config):
     milestones = milestones if isinstance(milestones, dict) else {}
 
     with closing(project.open_state(repo)) as db:
-        status = project.status(db)
+        with db:
+            db.execute("BEGIN")
+            status = project.status(db)
+            attempts.show_schedules(db, status["jobs"])
         completion_dates = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'completions' AND type = 'table'").fetchone():
             for row in db.execute("SELECT job, details FROM completions"):
@@ -184,6 +187,11 @@ def state(repo, config):
                 "verification_failed": bool(checks and checks["status"] == "fail"),
                 "attempt_measurements": measurements,
             })
+            if entry := job.get("dispatch_queue"):
+                jobs[-1]["dispatch_queue"] = {key: entry[key] for key in ("state", "reason", "start_at")}
+                if entry["state"] == "failed":
+                    issues.append({"id": f"issue-{key}-schedule", "job": key,
+                                   "state": "scheduled dispatch failed", "attempt_state": None})
             if job["state"] in ("failed", "claiming") or attempt_status.get("state") in (
                 "cancelled", "timed_out", "interrupted", "launch_failed",
             ):
@@ -503,6 +511,7 @@ summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 
 .model-colour.badge { --badge-colour: var(--model-colour); }
 .job-status { font-size: .95rem; }
 .status-waiting { --badge-colour: var(--soft); }
+.status-scheduled { --badge-colour: var(--soft); }
 .status-manager { --badge-colour: var(--hard); }
 .status-working { --badge-colour: var(--model-colour); }
 .status-done { --badge-colour: var(--accent); }
@@ -660,9 +669,12 @@ def job_status(job, pr_number, working_elapsed):
         return "waiting", "!", "Waiting for you", step
     if state == "briefed":
         return "waiting", "!", "Waiting for you", "Approve dispatch"
+    if state == "queued":
+        entry = job["dispatch_queue"]
+        return "scheduled", "○", "Queued", html.escape(attempts.queue_description(entry))
     if state == "claiming" or job.get("attempt_state") in attempts.ACTIVE:
         return "working", "▶", "Working", working_elapsed
-    if state == "failed" or job.get("verification_failed"):
+    if state == "failed" or job.get("verification_failed") or job.get("dispatch_queue", {}).get("state") == "failed":
         return "manager", "◆", "Manager action", "Review failure"
     if state in ("returned", "running"):
         return "manager", "◆", "Manager action", "Collect and verify"

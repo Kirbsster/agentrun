@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import signal
 import sqlite3
 import subprocess
@@ -9,9 +10,10 @@ import sys
 import time
 import uuid
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import adapters, claim, policy, processes, project, provider_quota, quota
+from . import adapters, claim, policy, processes, project, provider_quota, quota, records
 
 ACTIVE = ("queued", "starting", "running", "external")
 TERMINAL = ("exited", "cancelled", "timed_out", "interrupted", "launch_failed")
@@ -20,6 +22,13 @@ START_STATES = {"dispatch": ("claimed",), "followup": ("returned", "failed", "ve
                 "retry": ("returned", "failed", "verified"),
                 "escalate": ("returned", "failed", "verified"),
                 "handoff": ("claimed", "returned", "failed", "verified")}
+MAX_SCHEDULE_DELAY = 31 * 86400
+
+
+class QuotaRefusal(ValueError):
+    def __init__(self, message, resets):
+        super().__init__(message)
+        self.resets = resets
 
 
 def connect(repo=None):
@@ -44,6 +53,13 @@ def connect(repo=None):
     """)
     if repo is not None:
         db.execute("ATTACH DATABASE ? AS project", (str(Path(repo) / ".agentrun/state.sqlite3"),))
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS project.dispatch_queue (
+                job TEXT PRIMARY KEY REFERENCES jobs(id), id TEXT NOT NULL,
+                start_at REAL NOT NULL, reason TEXT NOT NULL, when_quota_allows INTEGER NOT NULL,
+                waiter_pid INTEGER, waiter_identity TEXT, error TEXT, assumed_resets TEXT
+            )
+        """)
     return db
 
 
@@ -112,24 +128,32 @@ def finish(db, attempt, state, exit_code=None):
         """, (state, exit_code, time.time(), attempt))
 
 
-def headroom(provider, account, config, model=None):
+def quota_windows(provider, account, config, model, *, now=None):
     max_age = policy.count(config, "quota_max_age_seconds")
     if provider == "claude":
-        result = quota.status(account, max_age)
+        result = quota.status(account, max_age, now=now)
     else:
-        result = provider_quota.status(provider, account, max_age)
+        result = provider_quota.status(provider, account, max_age, now=now)
     windows = [window for window in result["windows"] if window["status"] != "disabled"]
     if provider == "agy":
         windows = provider_quota.agy_model_windows(windows, model)
+    return windows
+
+
+def window_headroom(windows):
     known = [window["used_percentage"] for window in windows if window["status"] == "observed"]
     return max(known, default=None), bool(windows) and len(known) == len(windows)
 
 
-def admit(db, repo, provider, account, project_config, shared, readings, override):
+def headroom(provider, account, config, model=None):
+    return window_headroom(quota_windows(provider, account, config, model))
+
+
+def admit(db, repo, provider, account, project_config, shared, readings, override, *, windows=(), now=None):
     active = db.execute(
         f"SELECT repo, provider, account, reserve FROM attempts WHERE state IN {ACTIVE_SQL} "
         "UNION ALL SELECT repo, provider, account, reserve FROM interview_slots WHERE expires > ?",
-        (time.time(),),
+        (time.time() if now is None else now,),
     ).fetchall()
     matching = [row for row in active if row["provider"] == provider and row["account"] == account]
     if len(active) >= policy.count(shared, "global_concurrency"):
@@ -146,12 +170,19 @@ def admit(db, repo, provider, account, project_config, shared, readings, overrid
     if soft > hard:
         raise ValueError("Quota soft threshold exceeds hard threshold")
     manager = policy.percentage(shared, "claude_manager_reserve_percentage") if provider == "claude" else 0
-    projected = None if used is None else used + estimated + sum(row["reserve"] for row in matching)
-    if projected is not None and (projected >= hard or (manager and projected >= 100 - manager)):
-        raise ValueError("Known quota usage exceeds the hard threshold or Claude manager reserve")
-    if (not complete or (projected is not None and projected >= soft)) and not override:
-        raise ValueError("Quota unknown, stale or above the soft threshold. Provide --override-quota with a reason.")
-    return estimated
+    reserved = estimated + sum(row["reserve"] for row in matching)
+    projected = None if used is None else used + reserved
+    ceiling = min(hard, 100 - manager) if manager else hard
+    if projected is not None and projected >= ceiling:
+        reason = "Known quota usage exceeds the hard threshold or Claude manager reserve"
+    elif (not complete or (projected is not None and projected >= soft)) and not override:
+        reason = "Quota unknown, stale or above the soft threshold. Provide --override-quota with a reason."
+    else:
+        return estimated
+    threshold = ceiling if override else min(soft, ceiling)
+    resets = [window.get("resets_at") for window in windows
+              if window["status"] != "observed" or window["used_percentage"] + reserved >= threshold]
+    raise QuotaRefusal(reason, resets)
 
 
 def same_request(row, mode, note, handoff):
@@ -172,8 +203,106 @@ def checked_worktree(repo, details):
     return path, head
 
 
-def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, model=None, effort=None):
+def parse_start(value, now):
+    duration = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd])", value)
+    try:
+        if duration:
+            start = now + float(duration[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[duration[2]]
+        else:
+            parsed = datetime.fromisoformat(value)
+            start = parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp()
+    except (ValueError, OverflowError, OSError) as error:
+        raise ValueError("--not-before requires an ISO-8601 date and time or a duration such as 90m or 5h") from error
+    if not now < start <= now + MAX_SCHEDULE_DELAY:
+        raise ValueError("--not-before must be in the future and at most 31 days ahead")
+    return start
+
+
+def queue_summary(row):
+    return {
+        "id": row["id"], "job": row["job"], "state": "failed" if row["error"] else "queued",
+        "start_at": datetime.fromtimestamp(row["start_at"], timezone.utc).isoformat(),
+        "reason": row["reason"], "when_quota_allows": bool(row["when_quota_allows"]),
+        "error": row["error"], "assumed_quota_resets": json.loads(row["assumed_resets"] or "[]"),
+    }
+
+
+def show_schedules(db, jobs):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'dispatch_queue' AND type = 'table'").fetchone():
+        return
+    entries = {row["job"]: row for row in db.execute("SELECT * FROM dispatch_queue")}
+    for job in jobs:
+        if job["state"] == "claimed" and (row := entries.get(job["id"])) is not None:
+            job["dispatch_queue"] = queue_summary(row)
+            if row["error"] is None:
+                job["state"] = "queued"
+
+
+def queue_description(entry):
+    return f"{entry['reason']} · {entry['start_at']}"
+
+
+def queued_job(db, job):
+    return db.execute("SELECT * FROM project.dispatch_queue WHERE job = ?", (job,)).fetchone()
+
+
+def owns_queue(current, waiter):
+    return current is not None and current["error"] is None and all(
+        current[key] == waiter[key] for key in ("id", "waiter_pid", "waiter_identity")
+    )
+
+
+def queue_process_alive(row):
+    expected = row["waiter_identity"]
+    return expected is not None and identity(row["waiter_pid"], group=True) == expected
+
+
+def launch_waiter(db, repo, job, queue_id):
+    directory = private_directory(repo, queue_id)
+    process = processes.detach(script("agentrun.supervisor", "queue", repo, job, queue_id),
+                               cwd=repo, output=directory / "waiter.log", env=module_env())
+    owned = identity(process.pid, group=True)
+    if owned is None:
+        raise ValueError("Waiter process group identity could not be recorded")
+    db.execute("UPDATE project.dispatch_queue SET waiter_pid = ?, waiter_identity = ? WHERE job = ?",
+               (process.pid, owned, job))
+
+
+def schedule(db, repo, job, start, reason, when_quota_allows, waiter=None, *, assumed=()):
+    try:
+        datetime.fromtimestamp(start, timezone.utc)
+    except (ValueError, OverflowError, OSError) as error:
+        raise ValueError("Scheduled start time is out of range") from error
+    if waiter is None:
+        queue_id = uuid.uuid4().hex
+        db.execute("DELETE FROM project.dispatch_queue WHERE job = ?", (job,))
+        db.execute("""
+            INSERT INTO project.dispatch_queue (job, id, start_at, reason, when_quota_allows)
+            VALUES (?, ?, ?, ?, ?)
+        """, (job, queue_id, start, reason, when_quota_allows))
+        launch_waiter(db, repo, job, queue_id)
+    else:
+        db.execute("UPDATE project.dispatch_queue SET start_at = ?, reason = ?, assumed_resets = ? WHERE job = ?",
+                   (start, reason, project.json_text(assumed), job))
+    return queue_summary(queued_job(db, job))
+
+
+def fail_queue(db, job, error, *, assumed=None):
+    db.execute("""
+        UPDATE project.dispatch_queue SET error = ?, waiter_pid = NULL, waiter_identity = NULL,
+            assumed_resets = COALESCE(?, assumed_resets) WHERE job = ?
+    """, (error, project.json_text(assumed) if assumed is not None else None, job))
+    return queue_summary(queued_job(db, job))
+
+
+def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, model=None, effort=None,
+             when_quota_allows=False, not_before=None, waiter=None, clock=time.time):
     repo = Path(repo).resolve()
+    if mode != "dispatch" and (when_quota_allows or not_before is not None or waiter is not None):
+        raise ValueError("Only initial dispatches can be scheduled")
+    if override is not None and (when_quota_allows or not_before is not None):
+        raise ValueError("--override-quota cannot be combined with scheduled dispatch")
+    start = parse_start(not_before, clock()) if not_before is not None else None
     if override is not None and not override.strip():
         raise ValueError("Quota override reason cannot be empty")
     if mode in ("followup", "retry", "escalate") and (not isinstance(note, str) or not note.strip() or len(note) > 8000 or "\0" in note):
@@ -182,6 +311,8 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
     with closing(project.open_state(repo)) as project_db:
         row = project.get_job(project_db, job)
         if row["state"] == "running":
+            if waiter is not None:
+                raise ValueError("Job is no longer dispatchable")
             if mode != "escalate":
                 with closing(connect()) as db:
                     previous = latest(db, repo, job)
@@ -196,7 +327,10 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                              else "Collect an attempt before escalating" if mode == "escalate"
                              else "Collect an attempt before a follow-up or retry")
         route = json.loads(row["route"])
-        details = json.loads(project_db.execute("SELECT details FROM job_claims WHERE job_id = ?", (job,)).fetchone()[0])
+        claim_row = project_db.execute("SELECT details FROM job_claims WHERE job_id = ?", (job,)).fetchone()
+        if claim_row is None:
+            raise ValueError("Job has no claim record")
+        details = json.loads(claim_row["details"])
     if mode == "escalate":
         from . import routing
         target = routing.ladder_step(config, route["provider"], route["model"], route["effort"],
@@ -218,21 +352,18 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             raise ValueError("Configure this Claude handoff type in the human-approved worker profile")
         if handoff["kind"] == "cloud" and not details["branch"]:
             raise ValueError("Cloud handoffs require a code claim with a reserved branch")
-    else:
+    elif start is None:
         adapters.auth(provider, repo)
         adapters.preflight(provider, worktree)
-    if provider != "claude" and profile.get("refresh_quota", True):
+    refresh_failed = False
+    if start is None and provider != "claude" and (waiter is not None or profile.get("refresh_quota", True)):
         try:
             provider_quota.refresh(provider, account)
         except (ValueError, OSError, subprocess.TimeoutExpired) as error:
             if not override:
                 raise ValueError("Quota refresh failed. Inspect quota or provide --override-quota with a reason.") from error
-            readings = (headroom(provider, account, shared, effective_model)[0], False)
-        else:
-            readings = headroom(provider, account, shared, effective_model)
-    else:
-        readings = headroom(provider, account, shared, effective_model)
-    cli_version = None if handoff else adapters.version(provider, repo)
+            refresh_failed = True
+    cli_version = None if handoff or start is not None else adapters.version(provider, repo)
 
     attempt = uuid.uuid4().hex
     with closing(connect(repo)) as db:
@@ -240,6 +371,12 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             project.ensure_route_history(db, schema="project")
         with db:
             db.execute("BEGIN IMMEDIATE")
+            queued = queued_job(db, job)
+            if waiter is not None:
+                if not owns_queue(queued, waiter) or queued["start_at"] > clock():
+                    return None
+            elif queued is not None and queued["error"] is None:
+                raise ValueError("Job already has a scheduled dispatch. Cancel it before issuing a new dispatch.")
             current = db.execute("SELECT state, route, spec FROM project.jobs WHERE id = ?", (job,)).fetchone()
             previous = latest(db, repo, job)
             if current["state"] not in START_STATES[mode]:
@@ -247,6 +384,12 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                     return summary(previous)
                 raise ValueError("Job is no longer dispatchable")
             spec = json.loads(current["spec"])
+            if mode == "dispatch":
+                for dependency in spec["depends_on"]:
+                    dep = db.execute("SELECT state, spec FROM project.jobs WHERE id = ?", (dependency,)).fetchone()
+                    required = "merged" if json.loads(dep["spec"])["type"] == "code" else "accepted"
+                    if dep["state"] != required:
+                        raise ValueError(f"Dependency {dependency} must be {required} first")
             attempt_rows = db.execute("SELECT profile FROM attempts WHERE repo = ? AND job = ?", (str(repo), job)).fetchall()
             escalations = sum(json.loads(entry["profile"]).get("mode") == "escalate" for entry in attempt_rows)
             ordinary = len(attempt_rows) - escalations
@@ -273,7 +416,33 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                 if not adapters.session_identifier(session) or previous["state"] != "exited":
                     raise ValueError("No usable session ID from the previous attempt. Use retry.")
                 anchor = json.loads(previous["profile"]).get("report_anchor", previous["id"])
-            reserved = admit(db, repo, provider, account, config, shared, readings, override)
+            if mode != "escalate":
+                version = db.execute("SELECT MAX(version) FROM project.briefs WHERE job_id = ?", (job,)).fetchone()[0]
+                if version is None:
+                    raise ValueError("Job has no saved brief")
+            if start is not None:
+                return schedule(db, repo, job, start, "not-before", when_quota_allows)
+            now = clock()
+            windows = quota_windows(provider, account, shared, effective_model, now=now)
+            assumed = []
+            if waiter is not None and provider == "claude":
+                for window in windows:
+                    if window["status"] == "expired":
+                        assumed.append({key: window[key] for key in ("window", "resets_at")})
+                        window.update(status="observed", used_percentage=0)
+            used, complete = window_headroom(windows)
+            try:
+                reserved = admit(db, repo, provider, account, config, shared, (used, complete and not refresh_failed),
+                                 override, windows=windows, now=now)
+            except QuotaRefusal as error:
+                if when_quota_allows:
+                    reset = min((reset for reset in error.resets if reset is not None and reset > now), default=None)
+                    if reset is not None:
+                        return schedule(db, repo, job, reset + policy.quota_reset_margin(shared), "quota reset",
+                                        when_quota_allows, waiter, assumed=assumed)
+                if waiter is None:
+                    raise
+                return fail_queue(db, job, str(error), assumed=assumed)
             if mode == "escalate":
                 current_route = json.loads(current["route"])
                 target = routing.ladder_step(config, current_route["provider"], current_route["model"],
@@ -297,14 +466,14 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                 version = project.save_brief_version(db, job, spec, new_route, schema="project")["version"]
                 route_snapshot = new_route | {"cli_version": cli_version}
             else:
-                version = db.execute("SELECT MAX(version) FROM project.briefs WHERE job_id = ?", (job,)).fetchone()[0]
                 route_snapshot = json.loads(current["route"]) | {"cli_version": cli_version}
-            now = time.time()
             runtime = spec["runtime_seconds"]
             selected_profile = {key: profile[key] for key in ("allow_git_metadata", "allowed_tools", "commit_trailer")
                                 if key in profile}
             selected_profile.update(mode=mode, note=note, session=session, start_head=start_head,
                                     prior_attempt=previous["id"] if previous else None, report_anchor=anchor, handoff=handoff)
+            if assumed:
+                selected_profile["assumed_quota_resets"] = assumed
             db.execute("""
                 INSERT INTO attempts (id, repo, job, provider, account, route, profile, brief_version,
                                       state, created, deadline, reserve, override_reason)
@@ -313,6 +482,8 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                   project.json_text(selected_profile), version, "external" if handoff else "queued",
                   now, now + runtime, reserved, override))
             db.execute("UPDATE project.jobs SET state = 'running' WHERE id = ?", (job,))
+            if queued is not None:
+                db.execute("DELETE FROM project.dispatch_queue WHERE job = ?", (job,))
             if db.execute("SELECT 1 FROM project.sqlite_master WHERE type='table' AND name='verification'").fetchone():
                 verified = db.execute("SELECT report FROM project.verification WHERE job = ?", (job,)).fetchone()
                 if verified:
@@ -341,8 +512,17 @@ def summary(row):
           "effort": route["effort"], "cli_version": route.get("cli_version"),
           "brief_version": row["brief_version"],
           "mode": request.get("mode", "dispatch"), "prior_attempt": request.get("prior_attempt"),
+          **({"assumed_quota_resets": request["assumed_quota_resets"]} if request.get("assumed_quota_resets") else {}),
           "needs_external_confirmation": row["state"] == "external" and
           (bool(row["cancel_requested"]) or row["deadline"] <= time.time())}
+
+
+def record_dispatch(repo, result, route, override=None):
+    records.emit(repo, result["mode"], result["id"], result["job"],
+                 provider=route.get("provider"), model=route.get("model"), effort=route.get("effort"),
+                 status=result["state"], cli_version=result["cli_version"], attempt_mode=result["mode"],
+                 prior_attempt=result["prior_attempt"], quota_override_reason=override, routing_reason=route.get("reason"),
+                 **({"assumed_quota_resets": result["assumed_quota_resets"]} if result.get("assumed_quota_resets") else {}))
 
 
 def workers(repo):
@@ -376,31 +556,62 @@ def recover(repo):
                 signal_worker(row, signal.SIGKILL)
             finish(db, row["id"], "interrupted")
             recovered.append(summary(item(db, row["id"])))
+    with closing(connect(repo)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        rows = db.execute("SELECT * FROM project.dispatch_queue WHERE error IS NULL ORDER BY start_at").fetchall()
+        for row in rows:
+            if queue_process_alive(row):
+                continue
+            try:
+                launch_waiter(db, repo, row["job"], row["id"])
+            except (OSError, ValueError) as error:
+                recovered.append(queue_summary(row) | {"recovery": "waiter restart failed", "error": str(error)})
+            else:
+                recovered.append(queue_summary(row) | {"recovery": "waiter restarted"})
     return recovered
 
 
 def cancel(repo, job):
-    with closing(connect()) as db, db:
-        row = latest(db, repo, job)
-        if row is None:
-            raise ValueError("Job has no attempt")
-        if row["state"] in ACTIVE:
-            db.execute("UPDATE attempts SET cancel_requested = 1 WHERE id = ?", (row["id"],))
-        return summary(item(db, row["id"]))
+    with closing(connect(repo)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        queued = queued_job(db, job)
+        if queued is not None:
+            db.execute("DELETE FROM project.dispatch_queue WHERE job = ?", (job,))
+        else:
+            row = latest(db, repo, job)
+            if row is None:
+                raise ValueError("Job has no attempt")
+            if row["state"] in ACTIVE:
+                db.execute("UPDATE attempts SET cancel_requested = 1 WHERE id = ?", (row["id"],))
+            return summary(item(db, row["id"]))
+    if queue_process_alive(queued):
+        try:
+            os.killpg(queued["waiter_pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    return {"id": queued["id"], "job": job, "state": "claimed"}
 
 
 def wait(repo, job, timeout):
     stop = time.monotonic() + timeout if timeout is not None else None
     while True:
-        results = workers(repo)
+        with closing(connect(repo)) as db, db:
+            db.execute("BEGIN")
+            results = [summary(row) for row in db.execute(
+                "SELECT * FROM attempts WHERE repo = ? ORDER BY created DESC", (str(repo),))]
+            queued = [queue_summary(row) for row in db.execute("SELECT * FROM project.dispatch_queue")
+                      if job is None or row["job"] == job]
         if job is not None:
             results = [result for result in results if result["job"] == job][:1]
-        if not results:
-            raise ValueError("No matching attempts")
+        if not results and not queued:
+            raise ValueError("No matching attempts or scheduled dispatches")
+        for entry in queued:
+            if entry["state"] == "failed":
+                return entry
         for result in results:
             if result["state"] in TERMINAL and (job is not None or not result["collected"]):
                 return result
-        if job is None and all(result["collected"] for result in results):
+        if job is None and not queued and all(result["collected"] for result in results):
             return {"state": "idle", "job": None}
         if stop is not None and time.monotonic() >= stop:
             return {"state": "waiting", "job": job}

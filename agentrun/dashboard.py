@@ -2,7 +2,7 @@
 
 import time
 
-from . import workspace
+from . import attempts, workspace
 
 
 def create(repo):
@@ -96,6 +96,8 @@ def create(repo):
                 f"Dependencies: {', '.join(job['depends_on']) or 'none'}\n"
                 + "\n".join(f"{key}: {value}" for key, value in (job["usage"] or {}).items())
             )
+            if job and job.get("dispatch_queue"):
+                content += "\n" + attempts.queue_description(job["dispatch_queue"])
             self.query_one("#selection", Static).update(Text(content))
 
     return Dashboard()

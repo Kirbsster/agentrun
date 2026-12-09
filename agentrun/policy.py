@@ -16,6 +16,7 @@ DEFAULT_SHARED = {
     "global_concurrency": 4,
     "account_concurrency": 2,
     "quota_max_age_seconds": 1800,
+    "quota_reset_margin_seconds": 120,
     "soft_used_percentage": 85,
     "hard_used_percentage": 95,
     "claude_manager_reserve_percentage": 15,
@@ -108,6 +109,13 @@ def percentage(config, key):
     value = config.get(key)
     if type(value) not in (int, float) or not 0 <= value <= 100:
         raise ValueError(f"{key} must be a percentage from 0 to 100")
+    return value
+
+
+def quota_reset_margin(config):
+    value = config["quota_reset_margin_seconds"]
+    if type(value) is not int or value < 0:
+        raise ValueError("quota_reset_margin_seconds must be a nonnegative integer")
     return value
 
 

@@ -67,6 +67,9 @@ def parse_args(argv):
         execution = project_command(name)
         execution.add_argument("job")
         execution.add_argument("--override-quota", metavar="REASON")
+        if name == "dispatch":
+            execution.add_argument("--when-quota-allows", action="store_true", help="Queue until a blocking quota window resets")
+            execution.add_argument("--not-before", metavar="TIME", help="Queue until an ISO-8601 time or a duration such as 90m")
         if name == "followup":
             execution.add_argument("message")
         if name in ("retry", "escalate"):
@@ -258,7 +261,9 @@ def run(args):
             for job in data["jobs"]:
                 worker = data["workers"].get(job["id"])
                 elapsed = f" · {int((time.time() - worker['started_at']) // 5) * 5}s" if worker else ""
-                lines.append(f"{job['id']} · {job['state']} · {job['attempt_state'] or 'no attempt'}" + elapsed)
+                detail = (attempts.queue_description(job["dispatch_queue"]) if job.get("dispatch_queue")
+                          else job["attempt_state"] or "no attempt")
+                lines.append(f"{job['id']} · {job['state']} · {detail}" + elapsed)
             for provider, windows in data["quota"].items():
                 labels = [f"{window['window']} {window.get('used_percentage', 'unknown')}% used ({window['status']})"
                           if 'used_percentage' in window else f"{window['window']} {window['status']}"
@@ -296,7 +301,9 @@ def run(args):
             return result, "\n".join(f"{row['job']} · {row['provider']} · {row['state']}" for row in result) or "No attempts"
         if args.command == "recover":
             result = attempts.recover(repo)
-            return result, f"Reconciled {len(result)} attempts"
+            schedules = [f"{row['job']} · {row['recovery']}" + (f" · {row['error']}" if row["error"] else "")
+                         for row in result if "recovery" in row]
+            return result, "\n".join([f"Reconciled {len(result) - len(schedules)} attempts", *schedules])
         if args.command == "wait":
             if args.any and args.job:
                 raise ValueError("Specify a job or --any")
@@ -324,12 +331,18 @@ def run(args):
             note = (args.message if args.command == "followup"
                     else args.reason if args.command in ("retry", "escalate") else None)
             extra = {"model": args.model, "effort": args.effort} if args.command == "escalate" else {}
+            if args.command == "dispatch":
+                extra = {"when_quota_allows": args.when_quota_allows, "not_before": args.not_before}
             result = attempts.dispatch(repo, args.job, args.override_quota, mode=args.command, note=note, **extra)
         elif args.command == "collect":
             result = attempts.collect(repo, args.job, reparse=args.reparse)
         else:
             result = getattr(attempts, args.command)(repo, args.job)
         description = f"{result['job'] or 'Any attempt'} · {result['state']}"
+        if "start_at" in result:
+            description += f" · {attempts.queue_description(result)}"
+            if result["error"]:
+                description += f" · {result['error']}"
         if args.command == "collect" and result.get("provider_error"):
             description += f" · {result['provider_error']}"
         return result, description
@@ -405,7 +418,10 @@ def run(args):
             result = lifecycle.finalize(db, repo, args.job, report_only=args.command == "accept")
             note = f" · worktree {result['cleanup']}" if result["cleanup"] else ""
             return result, f"{args.job} · {result['state']}{note}"
-        result = project.status(db)
+        with db:
+            db.execute("BEGIN")
+            result = project.status(db)
+            attempts.show_schedules(db, result["jobs"])
         if args.command == "inspect":
             entry = next((job for job in result["jobs"] if job["id"] == args.job), None)
             if entry is None:
@@ -417,7 +433,14 @@ def run(args):
                     entry["result"] = json.loads(row["result"]) if row["result"] else None
             entry["verification"] = verify.load_report(db, args.job)
             return entry, json.dumps(entry, indent=2)
-        jobs = [f"{job['id']} · {job['state']} · {job['spec']['title']}" for job in result["jobs"]]
+        jobs = []
+        for job in result["jobs"]:
+            line = f"{job['id']} · {job['state']} · {job['spec']['title']}"
+            if entry := job.get("dispatch_queue"):
+                line += f" · {attempts.queue_description(entry)}"
+                if entry["error"]:
+                    line += f" · scheduled dispatch failed · {entry['error']}"
+            jobs.append(line)
         return result, "\n".join([result["project"], *jobs])
 
 
@@ -442,23 +465,23 @@ def update_outputs(args, result):
     with closing(project.open_state(repo)) as db:
         row = project.get_job(db, job)
         route = json.loads(row["route"]) if row["route"] else {}
-    events = {"dispatch": "dispatch", "followup": "followup", "retry": "retry", "escalate": "escalate",
-              "collect": "return", "verify": "verify", "ready": "pr_ready", "merged": "merge", "accept": "accept"}
+    if command in ("dispatch", "followup", "retry", "escalate"):
+        if "start_at" not in result:
+            attempts.record_dispatch(repo, result, route, args.override_quota)
+        workspace.snapshot(repo)
+        return
+    events = {"collect": "return", "verify": "verify", "ready": "pr_ready", "merged": "merge", "accept": "accept"}
     key = result.get("attempt") or result.get("id") or verify.digest(result)
     fields = {"provider": route.get("provider"), "model": result.get("model") or route.get("model"),
               "effort": route.get("effort"), "status": result.get("state") or result.get("status")}
-    if command in ("dispatch", "followup", "retry", "escalate", "collect"):
+    if command == "collect":
         fields["cli_version"] = result.get("cli_version")
         fields["attempt_mode"] = result.get("mode")
         fields["prior_attempt"] = result.get("prior_attempt")
-    if command == "collect":
         fields["usage"] = result["usage"]
         fields["measurement"] = "reported" if result["usage"] is not None else "unknown"
         fields["execution_state"] = result["execution_state"]
         fields["elapsed_seconds"] = result["elapsed_seconds"]
-    if command in ("dispatch", "followup", "retry", "escalate"):
-        fields["quota_override_reason"] = args.override_quota
-        fields["routing_reason"] = route.get("reason")
     if command == "verify":
         fields["verified_head"] = result["head"]
         fields["scope_violations"] = len(result["scope_violations"])

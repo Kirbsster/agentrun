@@ -41,6 +41,15 @@ Artifact hand-off in step 6.
    `agentrun recover` reconciles interrupted processes. `agentrun cancel JOB` targets an owned
    attempt. A human decides permission changes. Code workers commit locally.
 
+   Prefer `agentrun dispatch JOB --when-quota-allows` over `--override-quota` when quota is
+   the only blocker. This starts immediately if admitted or queues until the first blocking
+   reset plus the configured margin. Use `--not-before 90m` or an ISO-8601 date and time to set
+   a fixed start. Combine both flags to allow quota rescheduling after that time. At each
+   scheduled start the waiter checks admission without override. It refreshes Codex and
+   Antigravity quota and records any expired Claude windows treated as 0% for admission when
+   no newer reading exists. Status, inspect, and the workspace show the schedule. Cancel
+   removes it and leaves the claim available, and recover can restart a dead waiter.
+
    When `routing.ladders` is configured in `.agentrun/config.json`, start on the lowest suitable
    ladder tier (shown by `agentrun route JOB`). If an attempt fails after collection, escalate
    explicitly with `agentrun escalate JOB --reason "..."` (optionally `--model` and `--effort` for
