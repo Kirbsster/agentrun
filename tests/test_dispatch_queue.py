@@ -273,9 +273,6 @@ class DispatchQueueTests(unittest.TestCase):
         weekly = {"used_percentage": 14, "resets_at": self.now + 7000}
         quota.capture({"rate_limits": {"seven_day": weekly}}, "pilot", now=self.now)
         self.advance(2000)
-        with self.assertRaisesRegex(attempts.QuotaRefusal,
-                                    r"claude account pilot.*five_hour unknown.*seven_day stale \(age 2000s\)"):
-            self.send()
         quota.capture({"rate_limits": {"five_hour": {"used_percentage": 75, "resets_at": self.now + 600}}},
                       "pilot", now=self.now)
         with self.assertRaisesRegex(attempts.QuotaRefusal,

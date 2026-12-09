@@ -11,6 +11,7 @@ from pathlib import Path
 
 WINDOWS = ("five_hour", "seven_day")
 SOURCE = "claude_code_statusline"
+STREAM_SOURCE = "claude_worker_stream"
 MAX_FRAME = 1_048_576
 
 
@@ -130,6 +131,55 @@ def capture(frame, account, *, now=None, path=None):
                   AND :seen > max(first_seen_at, coalesce(confirmed_at, first_seen_at))
             """, unchanged)
         return db.total_changes
+
+
+def stream_event(line, *, now=None):
+    """Return validated windows from one worker stream line, or None.
+
+    Only rate_limit_event lines with unifiedWindows are read. The result holds the event
+    status and, per window, used_percentage (0 to 100) and resets_at. Nothing else is kept.
+    """
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
+        return None
+    info = event.get("rate_limit_info")
+    unified = info.get("unifiedWindows") if isinstance(info, dict) else None
+    if not isinstance(unified, dict):
+        return None
+    now = int(time.time()) if now is None else now
+    windows = {}
+    for name in WINDOWS:
+        window = unified.get(name)
+        if not isinstance(window, dict):
+            continue
+        utilization, resets_at = window.get("utilization"), window.get("resetsAt")
+        if (type(utilization) not in (int, float) or not 0 <= utilization <= 1
+                or type(resets_at) is not int or not now < resets_at <= now + 31 * 86400):
+            continue
+        windows[name] = {"used_percentage": round(utilization * 100, 6), "resets_at": resets_at}
+    if not windows:
+        return None
+    status = info.get("status")
+    return {"status": status if isinstance(status, str) else None, "windows": windows}
+
+
+def capture_stream_event(line, account, *, now=None, path=None, source=STREAM_SOURCE):
+    """Feed one worker stream line into the Claude store through capture().
+
+    Returns the validated event (see stream_event) or None when nothing valid was found.
+    Validation and freshness, including confirmed_at renewal, follow capture().
+    """
+    if source != STREAM_SOURCE:
+        raise ValueError("Unknown quota source")
+    now = int(time.time()) if now is None else now
+    event = stream_event(line, now=now)
+    if event is None:
+        return None
+    capture({"rate_limits": event["windows"]}, account, now=now, path=path)
+    return event
 
 
 def status(account, max_age, *, now=None, path=None):

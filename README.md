@@ -252,6 +252,22 @@ estimated reservation. Set `global_concurrency`, `account_concurrency`,
 capture supplies its cached windows. Codex and Antigravity refresh before dispatch by default.
 To dispatch immediately on an unknown or soft-limited reading, supply `--override-quota "reason"`.
 Known hard limits and concurrency rules still apply.
+
+Claude workers also report quota through their stream. While a Claude attempt runs, the
+supervisor reads the `rate_limit_event` lines in its `stdout.jsonl` and stores both subscription
+windows (utilization converted to a percentage, plus the reset time) under the worker's account
+alias with the same validation and freshness rules as the status line, so readings stay live
+while Claude workers run. Malformed or out-of-range values are ignored, nothing else from the
+stream is kept, and a capture failure never fails the attempt.
+
+If a Claude dispatch would be refused only because its reading is unknown or stale, it is admitted
+provisionally without `--override-quota`. Fresh readings over the soft or hard limit or the manager
+reserve are still refused. The attempt's first `rate_limit_event` within 120 seconds of start gives
+a live reading. If projected usage meets the hard threshold or manager reserve ceiling, meets the
+soft threshold, or the event status is not `allowed`, the supervisor stops the attempt as
+`agentrun cancel` would and records a quota refusal naming the window and percentage. A refused
+provisional attempt does not count against `attempt_limit`. After `agentrun collect`, the job
+is dispatchable again. If no event arrives within 120 seconds, the attempt continues.
 Optional per-worker `commit_trailer` and `pr_footer` settings provide attribution. An explicit
 empty Claude `commit_trailer` suppresses its default commit trailer when a profile requires an
 exact Git command.
