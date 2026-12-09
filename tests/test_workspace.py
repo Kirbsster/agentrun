@@ -496,6 +496,21 @@ class JobPageTests(WorkspaceServerCase):
                 self.assertEqual(self._response(port, path, host="evil.example.test")[0], 403)
                 self.assertEqual(self._response(port, path, host="localhost:8765")[0], 200)
 
+    def test_tokens_page_is_live_escaped_and_host_restricted(self):
+        port = self._start_server()
+        status, headers, body = self._response(port, "/tokens")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertIn("default-src 'none'", body)
+        self.assertNotIn("<script", body)
+        self.assertIn('href="/"', body)
+        overview = self._get(port)[1]
+        self.assertNotIn('class="comparison"', overview)
+        self.assertIn('<a href="/tokens">Token usage</a>', overview)
+        self.assertEqual(self._response(port, "/tokens", host="evil.example.test")[0], 403)
+        self.assertEqual(self._response(port, "/tokens", host="localhost:8765")[0], 200)
+        self.assertEqual(self._response(port, "/tokens/")[0], 404)
+
     def test_job_json_matches_inspect(self):
         port = self._start_server()
         for job in ("P1", "R1", "M1"):
@@ -521,11 +536,14 @@ class JobPageTests(WorkspaceServerCase):
                     f'<div class="details-body"><p class="job-page-link"><a href="/jobs/{job}">Open job page</a></p>'))
         snapshot = workspace.state(self.repo, workspace.read_settings(self.repo))
         linked, plain = workspace.render(snapshot, job_pages=True), workspace.render(snapshot)
-        self.assertEqual(re.sub(r'<p class="job-page-link"><a href="/jobs/[^"]+">Open job page</a></p>', "", linked),
-                         plain)
+        stripped = re.sub(r'<p class="job-page-link"><a href="/jobs/[^"]+">Open job page</a></p>', "", linked)
+        self.assertEqual(stripped.replace('<a href="/tokens">Token usage</a>', ""), plain)
+        self.assertIn('<a href="/tokens">Token usage</a>', linked)
         built = workspace.build(self.repo)
         static = Path(built["file"]).read_text(encoding="utf-8")
         self.assertNotIn("/jobs/", static)
+        self.assertNotIn("/tokens", static)
+        self.assertNotIn('class="comparison"', static)
         self.assertIn('id="job-M1"', static)
         self.assertFalse((self.repo / ".agentrun/workspace/jobs").exists())
 
@@ -600,12 +618,14 @@ class WorkspaceRenderTests(unittest.TestCase):
         self.assertIn('Provider-reported total <span class="token-count">74,992</span>', agy_card)
         self.assertIn('>usage unknown</span>', rendered.split('id="job-A4">', 1)[1])
 
-        chart = rendered.split('class="comparison"', 1)[1].split("</section>", 1)[0]
+        self.assertNotIn('class="comparison"', rendered)
+        tokens_page = workspace.render_tokens(self.snapshot)
+        chart = tokens_page.split('class="comparison"', 1)[1].split("</section>", 1)[0]
         self.assertIn("Shared scale from 0 to 1,117,938 tokens", chart)
         rows = chart.split('<li>')[1:]
         self.assertEqual(len(rows), 3)
         for row, job_id, amount in zip(rows, ("A1", "A2", "A3"), ("1,117,938", "558,969", "567,705")):
-            self.assertIn(f'href="#job-{job_id}"', row)
+            self.assertIn(f'href="/#job-{job_id}"', row)
             self.assertIn(f'>{amount}</span>', row)
         self.assertIn("--width:100%", rows[0])
         self.assertIn("--width:50%", rows[1])
@@ -634,7 +654,8 @@ class WorkspaceRenderTests(unittest.TestCase):
         self.assertIn('Started <time datetime="1970-01-01T02:00:00+00:00">02:00 UTC</time>', rendered)
         self.assertIn("2m 0s elapsed in earlier attempts", rendered)
         self.assertIn(">568.7k tokens</span>", rendered)
-        self.assertIn("Includes provider-reported totals where a breakdown was unavailable.", rendered)
+        self.assertIn("Includes provider-reported totals where a breakdown was unavailable.",
+                      workspace.render_tokens(self.snapshot))
         self.assertIn('Provider-reported total <span class="token-count">1,000</span>', rendered)
         self.assertIn('Normalized total <span class="token-count">567,705</span>', rendered)
 
@@ -775,12 +796,84 @@ class WorkspaceRenderTests(unittest.TestCase):
         rendered = workspace.render(self.snapshot)
         self.assertIn('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
                       'style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">', rendered)
-        self.assertEqual(re.findall(r"https?://[^\s\"]+", rendered), [pr, pr])
+        self.assertEqual(re.findall(r"https?://[^\s\"]+", rendered), [pr])
         self.assertIn(f'href="{pr}"', rendered)
         for anchor in ("job-A1", "job-A2", "issue-A1-merge", "design-D1"):
             self.assertIn(f'id="{anchor}"', rendered)
         for text in ("<script", "private worker output", "private prompt"):
             self.assertNotIn(text, rendered)
+
+    def _groups(self, rendered):
+        found = {}
+        for key in ("needs", "working", "next", "done"):
+            if f'id="group-{key}"' in rendered:
+                part = rendered.split(f'id="group-{key}"', 1)[1]
+                part = re.split(r'<(?:section|details) class="job-group"|</section>\n<div class="workspace-sidebar">',
+                                part, maxsplit=1)[0]
+                found[key] = re.findall(r'<details class="job-card" id="job-([^"]+)"', part)
+        return found
+
+    def test_groups_order_counts_natural_sort_and_done_recency(self):
+        base = {"title": "T", "summary": "", "pr": None, "depends_on": [], "attempt_state": None}
+        states = {"N10": "ready", "N2": "returned", "AB": "failed", "C": "blocked", "N1": "verified",
+                  "N11": "claimed", "N3": "queued", "W1": "running",
+                  "P2": "planned", "P10": "briefed", "P1": "routed",
+                  "D1": "merged", "D2": "accepted", "D3": "merged"}
+        for job_id, status in states.items():
+            self.snapshot["jobs"].append(base | {"id": job_id, "state": status})
+        for job in self.snapshot["jobs"]:
+            if job["id"] == "N3":
+                job["dispatch_queue"] = {"state": "queued", "reason": "later", "start_at": None}
+        self.snapshot["jobs"][-3]["completed_at"] = 100
+        self.snapshot["jobs"][-2]["completed_at"] = 300
+        self.snapshot["jobs"][-1]["completed_at"] = 200
+        self.snapshot["workers"]["W1"] = {"started_at": 1, "state": "running", "provider": "codex"}
+        self.snapshot["jobs"][7] = self.snapshot["jobs"][7] | {"attempt_state": "running"}
+        rendered = workspace.render(self.snapshot)
+        self.assertEqual(self._groups(rendered), {
+            "needs": ["AB", "C", "N1", "N2", "N10"],
+            "working": ["N3", "N11", "W1"],
+            "next": ["P1", "P2", "P10"],
+            "done": ["D2", "D3", "D1"],
+        })
+        positions = [rendered.index(f'id="group-{key}"') for key in ("needs", "working", "next", "done")]
+        self.assertEqual(positions, sorted(positions))
+        for heading in ("Needs you · 5", "Working · 3", "Up next · 3"):
+            self.assertIn(f"<h3>{heading}</h3>", rendered)
+        self.assertIn('<details class="job-group" id="group-done"><summary>Done · 3</summary>', rendered)
+        self.assertNotIn('id="group-done" open', rendered)
+
+    def test_empty_groups_are_omitted_and_needs_shows_placeholder(self):
+        self.snapshot["jobs"] = [{"id": "A1", "title": "T", "summary": "", "pr": None, "depends_on": [],
+                                  "attempt_state": None, "state": "planned"}]
+        rendered = workspace.render(self.snapshot)
+        self.assertIn("<p class=\"job-group-empty\">Nothing needs you</p>", rendered)
+        for key in ("working", "done"):
+            self.assertNotIn(f'id="group-{key}"', rendered)
+        self.assertIn('id="group-next"', rendered)
+
+    def test_quota_is_one_closed_details_with_summary_bars(self):
+        self.snapshot["quota"] = {"codex": [
+            {"window": "primary", "pool": "codex", "status": "observed", "used_percentage": 40,
+             "window_minutes": 300},
+            {"window": "secondary", "pool": "codex", "status": "observed", "used_percentage": 90,
+             "window_minutes": 10080},
+        ]}
+        rendered = workspace.render(self.snapshot)
+        self.assertEqual(rendered.count('<details class="quota-details"'), 1)
+        self.assertNotIn('<details class="quota-details" open', rendered)
+        summary, rest = rendered.split('<details class="quota-details">', 1)[1].split("</summary>", 1)
+        for name in ("Codex", "Claude", "Antigravity"):
+            self.assertIn(f">{name}</strong>", summary)
+        codex = summary.split("provider-claude", 1)[0]
+        self.assertIn("<strong>40%</strong>", codex)
+        self.assertIn(">ok</span>", codex)
+        self.assertIn("<strong>90%</strong>", codex)
+        self.assertIn(">soft</span>", codex)
+        self.assertEqual(summary.count("5-hour"), 3)
+        self.assertEqual(summary.count("Weekly"), 3)
+        self.assertIn(">unknown</span>", summary)
+        self.assertIn('id="quota-codex"', rest)
 
     def test_status_badges_and_attention_panel(self):
         pr = "https://github.com/example/repo/pull/21"
@@ -807,19 +900,19 @@ class WorkspaceRenderTests(unittest.TestCase):
         self.snapshot["workers"]["A8"] = {"started_at": 100, "state": "running", "provider": "codex"}
         with patch.object(workspace.time, "time", return_value=225):
             rendered = workspace.render(self.snapshot)
-        panel = rendered.split('<h2 id="attention-heading">Needs your attention</h2>', 1)[1].split("</section>", 1)[0]
-        self.assertLess(rendered.index('id="quota-agy"'), rendered.index('id="attention-heading"'))
-        self.assertEqual(re.findall(r'href="#job-([^"]+)"', panel), ["A0", "A1", "A2"])
-        self.assertIn(f'href="{pr}"', panel)
+        self.assertNotIn("attention-heading", rendered)
+        self.assertLess(rendered.index('id="quota-agy"'), rendered.index('id="group-needs"'))
         for index, (_, group, step) in enumerate(cases):
             with self.subTest(index=index):
                 tab = rendered.split(f'id="job-A{index}">', 1)[1].split("</summary>", 1)[0]
                 self.assertIn(f"</span> {group}</span>", tab)
                 self.assertIn(f"<strong>{step}</strong>", tab)
-                if group == "Waiting for you":
-                    self.assertIn(f"Job title {index:02}</a> · {step}", panel)
-        self.snapshot["jobs"] = self.snapshot["jobs"][3:]
-        self.assertIn("<p>Nothing needs you</p>", workspace.render(self.snapshot))
+        self.assertEqual(self._groups(rendered), {
+            "needs": ["A0", "A2", "A3", "A4", "A5", "A6"], "working": ["A7", "A8"],
+            "next": ["A1", "A11"], "done": ["A9", "A10"],
+        })
+        self.snapshot["jobs"] = self.snapshot["jobs"][7:]
+        self.assertIn('<p class="job-group-empty">Nothing needs you</p>', workspace.render(self.snapshot))
 
 
 if __name__ == "__main__":
