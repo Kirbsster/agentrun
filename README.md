@@ -372,6 +372,14 @@ Supported provider names are `claude`, `agy`, and `codex`.
   sandbox with no Git directory grants. Verify linked-worktree commits in the real Codex sandbox
   without starting a model turn with
   `AGENTRUN_LIVE_CODEX_SANDBOX=1 python3 -B -m unittest discover -s tests -p test_codex_sandbox.py -v`.
+- The Codex adapter accepts the boolean `workers.codex.network` setting in
+  `.agentrun/config.json`. It defaults to `false`. Once dispatch forwards this setting,
+  `true` enables sandbox network access for code jobs that need local test servers and
+  headless browsers, with either Codex sandbox configuration. This grants outbound network
+  access as well as loopback access. Report jobs retain their default network restrictions.
+  Always run browser tests with fresh, temporary profiles. Workers must never browse with
+  signed-in profiles. The opt-in command above also checks loopback sockets and, if installed,
+  Playwright Chromium from `~/.cache/ms-playwright` in both network-enabled sandboxes.
 - A live private GitHub scratch pilot confirmed empty-commit draft creation, PR readiness,
   human merge observation, and worktree cleanup. Private Artifact publication still requires
   confirmation in the manager session.

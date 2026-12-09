@@ -101,7 +101,7 @@ def codex_git_metadata_dirs(worktree, *, git_dir=None, common=None):
     return tuple(resolved)
 
 
-def codex_worktree_permission_overrides(worktree, *, git_dir=None, common=None):
+def codex_worktree_permission_overrides(worktree, *, git_dir=None, common=None, network=False):
     paths = codex_git_metadata_dirs(worktree, git_dir=git_dir, common=common)
     rules = ", ".join(f'{_toml_string(path)} = "write"' for path in paths)
     profile = CODEX_WORKTREE_GIT_PROFILE
@@ -109,6 +109,7 @@ def codex_worktree_permission_overrides(worktree, *, git_dir=None, common=None):
         "-c", f"default_permissions={_toml_string(profile)}",
         "-c", f"permissions.{profile}.extends={_toml_string(':workspace')}",
         "-c", f"permissions.{profile}.filesystem={{{rules}}}",
+        *(["-c", f"permissions.{profile}.network.enabled=true"] if network else []),
     ]
 
 
@@ -118,11 +119,19 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
     provider, model, effort = (route[key] for key in ("provider", "model", "effort"))
     report = worker_kind != "code"
     if provider == "codex":
+        network = profile.get("network", False)
+        if type(network) is not bool:
+            raise ValueError("workers.codex.network must be a boolean")
+        network = network and not report
         allow_git = profile.get("allow_git_metadata") is True and not report
-        sandbox_args = (
-            codex_worktree_permission_overrides(worktree, git_dir=git_dir, common=common)
-            if allow_git else ("-s", "workspace-write")
-        )
+        if allow_git:
+            sandbox_args = codex_worktree_permission_overrides(
+                worktree, git_dir=git_dir, common=common, network=network,
+            )
+        else:
+            sandbox_args = ["-s", "workspace-write"]
+            if network:
+                sandbox_args.extend(("-c", "sandbox_workspace_write.network_access=true"))
         args = [
             "codex", "-a", "never", "exec", "--ignore-user-config", "-C", str(worktree),
             *sandbox_args, "-m", model, "-c",
