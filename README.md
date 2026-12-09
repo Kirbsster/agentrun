@@ -180,14 +180,22 @@ and return its usual display. Ensure `agentrun` is on the Claude process's PATH.
 
 Claude provides these fields after the session's first API response for supported
 subscription plans. A live Claude Code 2.1.336 session delivered both subscription windows
-to this receiver. Missing windows show as unknown. Identical samples and lower readings
-in the same reset window do not renew freshness, because callbacks can replay cached values.
-Readings show as stale after 30 minutes by default and as expired when their reset time
-passes. Adjust the freshness threshold with `--max-age SECONDS`. Use Claude Code's
+to this receiver. Missing windows show as unknown. A frame that records a new window,
+a later reset, or higher usage also confirms any other reported window whose usage and
+reset time match the stored values. A frame without any such advance leaves freshness
+unchanged, so replayed callbacks alone cannot keep a reading fresh. Lower usage within
+the same reset window is ignored. Age is measured from when the stored reading first
+appeared or was last confirmed, whichever is later. Readings show as stale after 30 minutes
+by default and as expired when their reset time passes. Adjust the display freshness
+threshold with `--max-age SECONDS`. Use Claude Code's
 interactive `/usage` for a direct subscription view when no recent callback has arrived.
 
+Run `agentrun quota` to see cached readings for the worker accounts in the project's
+`.agentrun/config.json`. With configured workers, `--json` returns an array of account
+reports. An explicit `--provider` or `--account` selects a single report.
+
 The receiver keeps only quota window values, reset times, the local account alias, and the
-time the sample was first seen. Its database is under
+timestamps when a sample was first seen and last confirmed. Its database is under
 `${XDG_STATE_HOME:-$HOME/.local/state}/agentrun`. It never reads Claude credentials or
 transcripts. This increment displays quota. Admission and manager reserve enforcement belong
 to the dispatch implementation.
