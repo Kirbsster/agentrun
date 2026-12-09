@@ -41,7 +41,7 @@ class WorkspaceServerCase(unittest.TestCase):
         self.addCleanup(env_patch.stop)
         project.init(self.repo, "Demo")
 
-    def _start_server(self):
+    def _start_server(self, *, stack=None):
         servers = []
         ready = threading.Event()
         errors = []
@@ -74,7 +74,10 @@ class WorkspaceServerCase(unittest.TestCase):
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive(), "workspace.serve thread did not stop cleanly")
 
-        self.addCleanup(stop)
+        if stack is None:
+            self.addCleanup(stop)
+        else:
+            stack.callback(stop)
         return server.server_port
 
     def _get(self, port, path="/", host=None):
@@ -88,15 +91,122 @@ class WorkspaceServerCase(unittest.TestCase):
         finally:
             conn.close()
 
-    def _update_config(self, workspace_settings):
+    def _update_config(self, workspace_settings, *, workers=None):
         config_path = self.repo / ".agentrun/config.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
         config["workspace"] = workspace_settings
+        if workers is not None:
+            config["workers"] = workers
         config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
 
 class WorkspaceTests(WorkspaceServerCase):
+    def test_serve_refreshes_configured_worker_accounts_until_shutdown(self):
+        self._update_config({"quota_refresh_seconds": 30}, workers={
+            "codex": {"account": "codex-team"},
+            "agy": {"account": "agy-team"},
+            "claude": {"account": "claude-team"},
+        })
+        calls = []
+        repeated = threading.Event()
+
+        def refresh(provider, account, stopped):
+            calls.append((provider, account, threading.current_thread()))
+            if len(calls) == 4:
+                repeated.set()
+
+        with patch.object(workspace, "quota_refresh_interval", return_value=0.02), \
+                patch.object(workspace, "refresh_worker_quota", side_effect=refresh):
+            with contextlib.ExitStack() as stack:
+                self._start_server(stack=stack)
+                self.assertTrue(repeated.wait(5))
+        self.assertEqual([(provider, account) for provider, account, _ in calls[:4]],
+                         [("codex", "codex-team"), ("agy", "agy-team")] * 2)
+        refresher = calls[0][2]
+        self.assertTrue(refresher.daemon)
+        self.assertFalse(refresher.is_alive())
+        self.assertTrue(all(thread is refresher for _, _, thread in calls))
+
+    def test_serve_validates_quota_refresh_interval_and_accepts_disabled(self):
+        for invalid in (-1, 1, 29, True, 30.0, "60", None):
+            with self.subTest(interval=invalid):
+                self._update_config({"quota_refresh_seconds": invalid})
+                with self.assertRaisesRegex(ValueError, r"workspace\.quota_refresh_seconds"):
+                    workspace.serve(self.repo, 0)
+        self.assertEqual(workspace.quota_refresh_interval({}), 60)
+        self.assertEqual(workspace.quota_refresh_interval({"quota_refresh_seconds": 30}), 30)
+        self._update_config({"quota_refresh_seconds": 0}, workers={"codex": {"account": "team"}})
+        with patch.object(workspace, "refresh_workspace_quota") as refresh:
+            with contextlib.ExitStack() as stack:
+                port = self._start_server(stack=stack)
+                self.assertEqual(self._get(port)[0], 200)
+            refresh.assert_not_called()
+
+    def test_hanging_quota_command_times_out_off_the_request_path(self):
+        self._update_config({"quota_refresh_seconds": 30}, workers={"agy": {"account": "team"}})
+        cli_path = self.tmp / "agy"
+        marker = self.tmp / "running"
+        cli_path.write_text('#!/bin/sh\ntouch "$QUOTA_TEST_MARKER"\nexec sleep 60\n')
+        cli_path.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": f"{self.tmp}:{os.environ['PATH']}",
+                                     "QUOTA_TEST_MARKER": str(marker)}), \
+                patch.object(workspace, "QUOTA_REFRESH_TIMEOUT", 2), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with contextlib.ExitStack() as stack:
+                port = self._start_server(stack=stack)
+                deadline = time.monotonic() + 5
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(marker.exists())
+                self.assertEqual(self._get(port)[0], 200)
+                self.assertEqual(stderr.getvalue(), "")
+                while not stderr.getvalue() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(stderr.getvalue(), "Workspace agy quota refresh timed out\n")
+                self.assertEqual(self._get(port)[0], 200)
+
+    def test_quota_refresh_failure_is_logged_once_without_error_details(self):
+        self._update_config({"quota_refresh_seconds": 30}, workers={"agy": {"account": "team"}})
+        repeatedly_failed = threading.Event()
+        failures = []
+
+        def refresh(provider, account, stopped):
+            failures.append((provider, account))
+            if len(failures) >= 2:
+                repeatedly_failed.set()
+            raise OSError(2, "secret detail")
+
+        with patch.object(workspace, "quota_refresh_interval", return_value=0.02), \
+                patch.object(workspace, "refresh_worker_quota", side_effect=refresh), \
+                contextlib.redirect_stderr(io.StringIO()) as stderr:
+            with contextlib.ExitStack() as stack:
+                port = self._start_server(stack=stack)
+                self.assertTrue(repeatedly_failed.wait(5))
+                self.assertEqual(self._get(port)[0], 200)
+            self.assertEqual(stderr.getvalue(),
+                             "Workspace agy quota refresh could not start or read the quota command\n")
+
+    def test_quota_command_caches_snapshot_under_worker_alias_and_keeps_it_on_error(self):
+        cli_path = self.tmp / "agy"
+        response = {
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{"buckets": [
+                {"id": "gemini-test", "window": "daily", "remaining_fraction": 0.7},
+            ]}]}},
+        }
+        cli_path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{json.dumps(response)}'\n")
+        cli_path.chmod(0o700)
+        stopped = threading.Event()
+        with patch.dict(os.environ, {"PATH": f"{self.tmp}:{os.environ['PATH']}"}):
+            self.assertIsNone(workspace.refresh_worker_quota("agy", "team", stopped))
+            cli_path.write_text("#!/bin/sh\necho secret >&2\nexit 9\n")
+            self.assertEqual(workspace.refresh_worker_quota("agy", "team", stopped)[0], "failed")
+        report = workspace.provider_quota.status("agy", "team", 1800)
+        self.assertEqual(report["status"], "observed")
+        self.assertEqual(report["windows"][0]["remaining_percentage"], 70)
+
     def test_serve_reports_bound_port_and_stops_on_lifetime_eof(self):
+        self._update_config({}, workers={"agy": {"account": "team"}})
         with contextlib.ExitStack() as stack:
             ready_read, ready_write = os.pipe()
             ready = stack.enter_context(os.fdopen(ready_read, "rb"))
@@ -106,8 +216,11 @@ class WorkspaceTests(WorkspaceServerCase):
             lifetime = stack.enter_context(os.fdopen(lifetime_write, "wb"))
             child = subprocess.Popen(
                 [sys.executable, "-B", "-c",
-                 "import sys; from agentrun.workspace import serve; "
-                 "serve(sys.argv[1], 0, ready_fd=int(sys.argv[2]), lifetime_fd=int(sys.argv[3]))",
+                 "import sys, threading; from agentrun import workspace; "
+                 "workspace.refresh_worker_quota = lambda provider, account, stopped: "
+                 "stopped.wait() and None; "
+                 "workspace.serve(sys.argv[1], 0, ready_fd=int(sys.argv[2]), lifetime_fd=int(sys.argv[3])); "
+                 "assert not any(t.name == 'workspace-quota-refresh' for t in threading.enumerate())",
                  str(self.repo), str(ready_write), str(lifetime_read)],
                 pass_fds=(ready_write, lifetime_read),
                 stdout=subprocess.DEVNULL,
