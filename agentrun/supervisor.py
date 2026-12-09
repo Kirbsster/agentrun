@@ -1,13 +1,56 @@
 """Detached per-attempt supervisor and ownership-gated worker entry point."""
 
+import json
 import os
 import signal
+import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing
 from pathlib import Path
 
 from . import attempts, policy, processes
+
+
+def wait_for_dispatch(repo, job, queue_id, *, clock=time.time, sleep=time.sleep):
+    with closing(attempts.connect(repo)) as db:
+        # The parent launches us before committing the schedule and our identity.
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            waiter = attempts.queued_job(db, job)
+            if (waiter is None or waiter["id"] != queue_id or waiter["waiter_pid"] != os.getpid()
+                    or not attempts.queue_process_alive(waiter)):
+                return 0
+        while attempts.owns_queue(row := attempts.queued_job(db, job), waiter):
+            delay = row["start_at"] - clock()
+            if delay > 0:
+                sleep(min(delay, 60))
+                continue
+            try:
+                result = attempts.dispatch(repo, job, None, waiter=waiter, clock=clock,
+                                           when_quota_allows=bool(row["when_quota_allows"]))
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if attempts.owns_queue(attempts.queued_job(db, job), waiter):
+                        result = attempts.fail_queue(db, job, str(error) or type(error).__name__)
+                    else:
+                        result = None
+                if result is None:
+                    refresh_workspace(repo)
+                    raise
+            if result is None:
+                continue
+            try:
+                if "start_at" not in result:
+                    route = attempts.item(db, result["id"])["route"]
+                    attempts.record_dispatch(repo, result, json.loads(route))
+            finally:
+                refresh_workspace(repo)
+            if "start_at" not in result or result["state"] == "failed":
+                break
+    return 0
 
 
 def execute(repo, attempt):
@@ -80,20 +123,24 @@ def supervise(repo, attempt):
         if outcome is None and time.time() >= row["deadline"] and row["worker_pid"] is None:
             outcome = "timed_out"
         attempts.finish(db, attempt, outcome or ("exited" if row["worker_pid"] else "launch_failed"), proc.returncode)
-    try:
-        from . import workspace
-
-        workspace.snapshot(repo)
-    except (OSError, ValueError) as error:
-        print(f"agentrun supervisor: saved attempt, workspace refresh failed: {error}", file=sys.stderr)
+    refresh_workspace(repo)
     return 0
 
 
-def main():
-    operation, repo, attempt = sys.argv[1:]
+def refresh_workspace(repo):
+    from . import workspace
+
     try:
-        return (execute if operation == "execute" else supervise)(Path(repo), attempt)
-    except (OSError, ValueError) as error:
+        workspace.snapshot(repo)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        print(f"agentrun supervisor: state saved, workspace refresh failed: {error}", file=sys.stderr)
+
+
+def main():
+    operation, repo, *args = sys.argv[1:]
+    try:
+        return {"execute": execute, "supervise": supervise, "queue": wait_for_dispatch}[operation](Path(repo), *args)
+    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         print(f"agentrun supervisor: {error}", file=sys.stderr)
         return 125
 

@@ -242,8 +242,8 @@ estimated reservation. Set `global_concurrency`, `account_concurrency`,
 `soft_used_percentage`, `hard_used_percentage`, `claude_manager_reserve_percentage`,
 `reservation_percentage`, and `quota_max_age_seconds` there as needed. Claude's status-line
 capture supplies its cached windows. Codex and Antigravity refresh before dispatch by default.
-An unknown or soft-limited reading requires `--override-quota "reason"`; known hard limits
-and concurrency rules still apply.
+To dispatch immediately on an unknown or soft-limited reading, supply `--override-quota "reason"`.
+Known hard limits and concurrency rules still apply.
 Optional per-worker `commit_trailer` and `pr_footer` settings provide attribution. An explicit
 empty Claude `commit_trailer` suppresses its default commit trailer when a profile requires an
 exact Git command.
@@ -275,6 +275,31 @@ agentrun ready A1
 # After the human merges A1 in GitHub
 agentrun merged A1
 ```
+
+Prefer `agentrun dispatch A1 --when-quota-allows` over `--override-quota` when quota is the
+only blocker. It dispatches immediately if admitted. Otherwise, if a blocking quota window has
+a future reset, the job is queued until the earliest such reset plus `quota_reset_margin_seconds`
+from the shared policy (default 120 seconds). Without a known future reset, dispatch reports the
+admission error.
+
+Use `agentrun dispatch A1 --not-before 90m` to schedule a fixed start. The flag accepts durations
+such as `90m` or `5h` and ISO-8601 date and time values such as `2026-12-10T15:00:00Z`. Times
+without an offset use UTC, and dates alone start at midnight UTC. The start must be in the future
+and at most 31 days away. Combine the
+flags to wait until the fixed time and then reschedule for a quota reset if needed. Scheduled
+dispatches always run admission without an override.
+
+The detached waiter survives the manager session and refreshes Codex or Antigravity quota before
+admission. For Claude, if the latest stored reading for a window has reached its reset, the
+waiter uses 0% for that window for admission only and records the assumption. Newer readings
+take precedence, and a window with no reading stays unknown. The quota display keeps showing
+expired readings as expired. Other admission or launch errors end the schedule.
+
+`agentrun status`, `agentrun inspect A1`, and the workspace show the start time and reason.
+`agentrun cancel A1` removes the schedule and returns the job to claimed so you can dispatch
+or schedule it again. If the waiter dies, `agentrun recover` restarts it or reports the restart
+error. A failed schedule leaves the claim
+available, with the failure reason in `agentrun inspect A1`.
 
 After GitHub confirms the merge, `agentrun merged JOB` safely removes the runner-owned
 worktree, including ignored and configured generated files, and the local and origin
