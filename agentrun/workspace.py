@@ -611,7 +611,14 @@ summary { min-height: 2.75rem; padding: .55rem 0; cursor: pointer; font-weight: 
 .jobs-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem 1rem; }
 .jobs-heading h2 { margin: 0 0 .85rem; }
 @media (max-width: 52rem) {
-  .quota-summary, .quota-provider { flex-wrap: wrap; }
+  .quota-summary { flex-direction: column; align-items: stretch; gap: .6rem; }
+  .quota-provider { flex: 0 0 auto; width: 100%; flex-wrap: wrap; gap: .25rem .9rem; }
+  .quota-name { flex: 1 0 100%; }
+  .quota-mini { flex: 1 1 12rem; flex-wrap: wrap; row-gap: .1rem; }
+  .quota-mini .quota-track { flex: 1 1 4rem; min-width: 4rem; }
+}
+@media (max-width: 26rem) {
+  .quota-mini { flex-basis: 100%; }
 }
 @media (max-width: 52rem) {
   .quota-grid, .workspace-grid { grid-template-columns: minmax(0, 1fr); }
