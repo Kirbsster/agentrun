@@ -157,6 +157,8 @@ def validate_job(spec):
     normalized = dict(spec)
     if "route_pinned" in spec and type(spec["route_pinned"]) is not bool:
         raise ValueError("route_pinned must be a boolean")
+    if "auto_dispatch" in spec and type(spec["auto_dispatch"]) is not bool:
+        raise ValueError("auto_dispatch must be a boolean")
     if "orchestration_strategies" in spec:
         strategies = spec["orchestration_strategies"]
         if (spec["type"] != "design" or not isinstance(strategies, list) or len(strategies) < 2

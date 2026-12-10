@@ -303,6 +303,14 @@ def publish(repo, record, head, title):
     return found
 
 
+def check_dependencies(db, spec):
+    for dependency in spec["depends_on"]:
+        dep = project.get_job(db, dependency)
+        required = "merged" if json.loads(dep["spec"])["type"] == "code" else "accepted"
+        if dep["state"] != required:
+            raise ValueError(f"Dependency {dependency} must be {required} first")
+
+
 def claim(db, repo, job_id):
     repo = Path(repo).resolve()
     if Path(git(repo, "rev-parse", "--show-toplevel")) != repo:
@@ -315,11 +323,7 @@ def claim(db, repo, job_id):
             if row["state"] not in ("briefed", "claiming", "claimed"):
                 raise ValueError("Job must be briefed before it can be claimed")
             spec = json.loads(row["spec"])
-            for dependency in spec["depends_on"]:
-                dep = project.get_job(db, dependency)
-                required = "merged" if json.loads(dep["spec"])["type"] == "code" else "accepted"
-                if dep["state"] != required:
-                    raise ValueError(f"Dependency {dependency} must be {required} first")
+            check_dependencies(db, spec)
             if row["state"] == "briefed":
                 db.execute("UPDATE jobs SET state = 'claiming' WHERE id = ?", (job_id,))
 

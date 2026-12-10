@@ -395,6 +395,33 @@ foreground. Use `agentrun recover` after an interruption to reconcile the in-fli
 and restart pending work. The workspace shows queue status and recent decisions, which
 are recorded in `.agentrun/metrics/events.jsonl`.
 
+### Auto-dispatch dependents
+
+Projects keep dependent dispatch manual by default (`auto_dispatch.mode: "off"`). To enable
+automatic dependent dispatch, add an `auto_dispatch` object to `.agentrun/config.json`:
+
+```json
+{
+  "auto_dispatch": {
+    "mode": "on"
+  }
+}
+```
+
+When enabled, every transition to `merged` (via `agentrun merged` or the automatic merge queue)
+or `accepted` (via `agentrun accept`) finds `planned` or `briefed` dependents whose dependencies
+are now all satisfied. For each eligible dependent, Agent Runner briefs, claims, and dispatches
+it automatically through runtime route confirmation (never with `--override-quota`). Managers
+still route jobs up front with `agentrun route` when they want a planning placeholder or pinned
+route; dependents without a placeholder select a suitable ladder's starting tier.
+
+Set `"auto_dispatch": false` in a job spec to opt a specific job out. Jobs refused by the brief
+checks (such as code jobs with `design_pass: true` missing `design_answers`) or for which runtime
+confirmation finds no runnable route are left undispatched with the reason recorded in
+`.agentrun/metrics/events.jsonl` and shown in `agentrun status` and the workspace view. A
+quota-only refusal queues the dependent via `--when-quota-allows` when a future reset is known;
+a concurrency refusal marks it waiting and retries automatically when a running attempt finishes.
+
 ## Workspace
 
 `agentrun workspace build` writes a self-contained HTML snapshot. Enable approved project

@@ -211,7 +211,9 @@ class DispatchQueueTests(unittest.TestCase):
                 self.assertEqual(self.send(job, when_quota_allows=True)["reason"], "quota reset")
                 self.assertEqual(self.inspect(job)["placeholder_route"]["provider"], "codex")
                 self.assertIsNone(self.inspect(job)["confirmed_route"])
-                attempts.cancel(self.repo, job)
+                # The fake waiter is this test process, so never signal it.
+                with patch.object(attempts.os, "killpg"):
+                    attempts.cancel(self.repo, job)
         self.current_quota(10, 10)
         self.assertEqual(self.send("SPEC")["provider"], "codex")
         self.assertEqual(self.inspect("SPEC")["confirmation_reason"], "Pinned route")
