@@ -251,6 +251,7 @@ estimated reservation. Set `global_concurrency`, `account_concurrency`,
 `reservation_percentage`, and `quota_max_age_seconds` there as needed. Claude's status-line
 capture supplies its cached windows. Codex and Antigravity refresh before dispatch by default.
 To dispatch immediately on an unknown or soft-limited reading, supply `--override-quota "reason"`.
+An explicit manual override applies only to the placeholder if no eligible replacement can run.
 Known hard limits and concurrency rules still apply.
 
 Claude workers also report quota through their stream. While a Claude attempt runs, the
@@ -588,7 +589,31 @@ In project configuration, set `routing.profile` to a reviewed version and provid
 `routing.candidates`. Each candidate names a provider, model, and effort. Optional fields
 include `tools`, `max_complexity`, and an ordinal `cost_rank` from 1 (lower cost) to 10.
 `agentrun route A1` previews a recommendation, available alternatives, and the budget evidence.
-Use the existing explicit route flags to apply a selection. `agentrun routing report` lists
+Use the explicit route flags to record a planning placeholder. Add `--pin` to keep that route
+fixed at dispatch. A job spec can also set `"route_pinned": true` to pin its selected route.
+
+At dispatch, including scheduled dispatch, Agent Runner checks current quota and the Claude
+manager reserve, concurrency, worker capabilities, earlier attempts, and reviewed evidence for
+the job's complexity. It keeps an eligible placeholder unless the evidence supports a cheaper
+tier on another configured ladder. If the placeholder cannot run, it looks for an eligible
+equivalent tier on another ladder. Ladder positions define equivalent tiers. Without a
+placeholder, dispatch considers only the starting tier of each configured ladder. A placeholder
+outside its configured ladder can still be used, but has no equivalent tier for automatic
+substitution. Only explicit escalation can move a job to a higher tier.
+
+Declare required tools in the job spec and list supported tools in the routing candidate or
+worker profile. Acceptance checks and verification commands that identify browser or socket
+use require a worker with those capabilities. Set `"requires_network": true` on a verification
+command when its name and arguments do not reveal that requirement. Codex code jobs need
+`workers.codex.network: true` for these checks.
+
+Confirmation checks quota without an override. A pinned route that cannot run follows the
+normal refusal or scheduling path. Agent Runner refreshes the brief when it changes the route.
+`agentrun inspect`, `agentrun status`, and the workspace job page show the placeholder,
+confirmed route, and confirmation reason. Route history and the dispatch event also include
+the inputs used for the decision.
+
+`agentrun routing report` lists
 recorded selections and the active profile. To roll back, select a previous published version.
 `agentrun retro --proposal proposed-settings.json` shows lessons, operational event counts,
 and a unified policy diff for review.
