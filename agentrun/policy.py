@@ -7,12 +7,14 @@ from pathlib import Path, PurePosixPath
 from . import quota
 
 DEFAULT_MERGE = {"mode": "manual", "method": "merge", "protected_paths": [], "require_clean_main": True}
+DEFAULT_AUTO_DISPATCH = {"mode": "off"}
 DEFAULT_PROJECT = {
     "project_concurrency": 2,
     "workers": {},
     "verification": {"profiles": {"standard": []}, "mandatory": [], "generated": [], "known_flaky": []},
     "workspace": {"publish_interval_seconds": 300, "public_jobs": {}, "designs": {}},
     "merge": DEFAULT_MERGE,
+    "auto_dispatch": DEFAULT_AUTO_DISPATCH,
 }
 DEFAULT_SHARED = {
     "global_concurrency": 4,
@@ -59,6 +61,16 @@ def merge_settings(repo):
         or not PurePosixPath(path).parts for path in paths
     ):
         raise ValueError("merge.protected_paths must contain repository-relative globs")
+    return config
+
+
+def auto_dispatch_settings(repo):
+    config = settings(repo)["auto_dispatch"]
+    if not isinstance(config, dict):
+        raise ValueError("auto_dispatch must be an object")
+    config = DEFAULT_AUTO_DISPATCH | config
+    if config["mode"] not in ("off", "on"):
+        raise ValueError("auto_dispatch.mode must be off or on")
     return config
 
 

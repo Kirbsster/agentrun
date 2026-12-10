@@ -78,6 +78,14 @@ Artifact hand-off in step 6.
    with `agentrun merged JOB`, then resume the queue. Check `agentrun merge-queue status` or
    the workspace for the queue and its decisions. Address any `needs-attention` reason before
    verifying and marking the job ready again.
+
+   With `auto_dispatch.mode: "on"` in `.agentrun/config.json` (default `"off"`), finishing a job
+   (`merged` or `accepted`, including via the merge queue) automatically briefs, claims, and
+   dispatches each eligible `planned` or `briefed` dependent whose dependencies are all satisfied,
+   using runtime route confirmation without `--override-quota`. Still route jobs up front when
+   planning; use `"auto_dispatch": false` in a job spec to opt a dependent out. Check
+   `agentrun status` or the workspace view for auto-dispatched, waiting (quota or concurrency),
+   `needs-route`, or refused dependents.
 6. Record observations with `agentrun lesson add "text" --job JOB --tag process`. Use
    `agentrun workspace build` for the shareable snapshot and `agentrun workspace publish`
    for the private Artifact hand-off. Check access in the Artifact UI before recording a publish.

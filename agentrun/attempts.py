@@ -32,6 +32,10 @@ class QuotaRefusal(ValueError):
         self.resets = resets
 
 
+class ConcurrencyRefusal(ValueError):
+    pass
+
+
 def connect(repo=None):
     db = quota.connect(quota.quota_db())
     db.execute("""
@@ -123,10 +127,18 @@ def latest(db, repo, job):
 
 def finish(db, attempt, state, exit_code=None):
     with db:
-        db.execute(f"""
+        row = db.execute("SELECT repo FROM attempts WHERE id = ?", (attempt,)).fetchone()
+        cursor = db.execute(f"""
             UPDATE attempts SET state = ?, exit_code = ?, finished = ?
             WHERE id = ? AND state IN {ACTIVE_SQL}
         """, (state, exit_code, time.time(), attempt))
+    if cursor.rowcount and row is not None:
+        from . import lifecycle
+
+        try:
+            lifecycle.retry_waiting_auto_dispatch(Path(row["repo"]))
+        except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
+            pass
 
 
 def quota_windows(provider, account, config, model, *, now=None):
@@ -207,11 +219,11 @@ def admit(db, repo, provider, account, project_config, shared, readings, overrid
                                  "limits": limits}
         inputs["active_reservation_percentage"] = sum(row["reserve"] for row in matching)
     if len(active) >= limits["global"]:
-        raise ValueError("Global worker concurrency reached")
+        raise ConcurrencyRefusal("Global worker concurrency reached")
     if len(matching) >= limits["account"]:
-        raise ValueError("Account worker concurrency reached")
+        raise ConcurrencyRefusal("Account worker concurrency reached")
     if project_active >= limits["project"]:
-        raise ValueError("Project worker concurrency reached")
+        raise ConcurrencyRefusal("Project worker concurrency reached")
 
     used, complete = readings
     estimated = policy.percentage(shared, "reservation_percentage")

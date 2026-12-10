@@ -335,6 +335,7 @@ def finalize(db, repo, job, *, report_only):
     if (result := completed()) is not None:
         return result
     common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    transitioned = False
     with claim.repository_lock(common) as directory:
         if (result := completed()) is not None:
             return result
@@ -342,6 +343,7 @@ def finalize(db, repo, job, *, report_only):
         if "cleanup_context" not in columns:
             db.execute("ALTER TABLE completions ADD COLUMN cleanup_context TEXT")
         previous = db.execute("SELECT * FROM completions WHERE job = ?", (job,)).fetchone()
+        transitioned = previous is None
         if previous:
             result = json.loads(previous["details"])
             context = json.loads(previous["cleanup_context"]) if previous["cleanup_context"] else None
@@ -381,6 +383,8 @@ def finalize(db, repo, job, *, report_only):
         save(result["cleanup"])
         claim.record_path(repo, directory, job).unlink(missing_ok=True)
         cleanup(repo, info | context, result["cleanup"], save=save)
+    if transitioned:
+        auto_dispatch_dependents(db, repo, job)
     return result
 
 
@@ -773,3 +777,175 @@ def run_queue(repo):
                         queue_event(repo, job, "recovery-required", "Could not reconcile the PR merge result")
                         break
         return queue_status(db, repo)
+
+
+NO_ROUTE_MARKERS = (
+    "Configure routing.ladders",
+    "A pinned job needs a route",
+    "Missing required tools",
+    "Routing candidate is disabled",
+    "exceeds the candidate's configured complexity",
+    "Codex network access is unavailable",
+    "CLI is unavailable",
+    "subscription-only",
+)
+
+
+def _is_no_route_error(error):
+    if isinstance(error, (attempts.QuotaRefusal, attempts.ConcurrencyRefusal)):
+        return False
+    message = str(error)
+    return any(marker in message for marker in NO_ROUTE_MARKERS)
+
+
+def init_auto_dispatch(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS auto_dispatch (
+        job TEXT PRIMARY KEY REFERENCES jobs(id),
+        state TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        trigger_job TEXT,
+        updated_at REAL NOT NULL
+    )""")
+
+
+def auto_dispatch_initialized(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'auto_dispatch'"
+    ).fetchone() is not None
+
+
+def record_auto_dispatch(db, repo, job, state, reason, trigger_job=None, **fields):
+    init_auto_dispatch(db)
+    with db:
+        db.execute("""
+            INSERT INTO auto_dispatch (job, state, reason, trigger_job, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(job) DO UPDATE SET
+                state = excluded.state,
+                reason = excluded.reason,
+                trigger_job = excluded.trigger_job,
+                updated_at = excluded.updated_at
+        """, (job, state, reason, trigger_job, time.time()))
+    records.emit(repo, "auto_dispatch", uuid.uuid4().hex, job,
+                 decision=state, reason=reason, trigger_job=trigger_job, **fields)
+    return {"job": job, "state": state, "reason": reason, "trigger_job": trigger_job}
+
+
+def show_auto_dispatch(db, jobs):
+    if not auto_dispatch_initialized(db):
+        return
+    entries = {row["job"]: row for row in db.execute("SELECT * FROM auto_dispatch")}
+    for job in jobs:
+        if (row := entries.get(job["id"])) is not None:
+            job["auto_dispatch"] = {
+                "state": row["state"],
+                "reason": row["reason"],
+                "trigger_job": row["trigger_job"],
+            }
+
+
+def _dispatch_dependent(db, repo, job_id, trigger_job, *, retry=False):
+    try:
+        result = attempts.dispatch(repo, job_id, None, when_quota_allows=True)
+    except attempts.ConcurrencyRefusal as error:
+        return record_auto_dispatch(
+            db, repo, job_id, "waiting", f"Waiting for concurrency: {error}",
+            trigger_job=trigger_job, wait_kind="concurrency",
+        )
+    except (attempts.QuotaRefusal, ValueError, OSError, subprocess.TimeoutExpired) as error:
+        state = "needs-route" if _is_no_route_error(error) else "refused"
+        return record_auto_dispatch(db, repo, job_id, state, str(error), trigger_job=trigger_job)
+    if "start_at" in result:
+        return record_auto_dispatch(
+            db, repo, job_id, "waiting", f"Waiting for quota reset ({result['start_at']})",
+            trigger_job=trigger_job, wait_kind="quota", start_at=result["start_at"],
+        )
+    reason = ("Retried and dispatched after attempt finished" if retry
+              else f"Auto-dispatched after {trigger_job}")
+    return record_auto_dispatch(
+        db, repo, job_id, "dispatched", reason,
+        trigger_job=trigger_job, attempt=result["id"],
+    )
+
+
+def auto_dispatch_dependents(db, repo, trigger_job):
+    repo = Path(repo).resolve()
+    try:
+        if policy.auto_dispatch_settings(repo)["mode"] != "on":
+            return []
+    except (OSError, ValueError):
+        return []
+    outcomes = []
+    with records.lock(repo / ".agentrun/auto-dispatch.lock"):
+        rows = db.execute(
+            "SELECT id, spec FROM jobs WHERE state IN ('planned', 'briefed') ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            dep_id = row["id"]
+            spec = json.loads(row["spec"])
+            if trigger_job not in spec["depends_on"]:
+                continue
+            current = db.execute("SELECT state, spec FROM jobs WHERE id = ?", (dep_id,)).fetchone()
+            if current is None or current["state"] not in ("planned", "briefed"):
+                continue
+            spec = json.loads(current["spec"])
+            try:
+                claim.check_dependencies(db, spec)
+            except ValueError:
+                continue
+            if spec.get("auto_dispatch") is False:
+                outcomes.append(record_auto_dispatch(
+                    db, repo, dep_id, "opt-out", "Job spec disables auto_dispatch", trigger_job=trigger_job,
+                ))
+                continue
+            try:
+                project.brief(db, dep_id)
+            except ValueError as error:
+                outcomes.append(record_auto_dispatch(
+                    db, repo, dep_id, "refused", str(error), trigger_job=trigger_job,
+                ))
+                continue
+            try:
+                claim.claim(db, repo, dep_id)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                outcomes.append(record_auto_dispatch(
+                    db, repo, dep_id, "refused", str(error), trigger_job=trigger_job,
+                ))
+                continue
+            outcomes.append(_dispatch_dependent(db, repo, dep_id, trigger_job))
+    return outcomes
+
+
+def retry_waiting_auto_dispatch(repo):
+    repo = Path(repo).resolve()
+    if not (repo / ".agentrun/state.sqlite3").is_file():
+        return []
+    try:
+        if policy.auto_dispatch_settings(repo)["mode"] != "on":
+            return []
+    except (OSError, ValueError):
+        return []
+    outcomes = []
+    with records.lock(repo / ".agentrun/auto-dispatch.lock"):
+        with closing(project.open_state(repo)) as db:
+            if not auto_dispatch_initialized(db):
+                return []
+            waiting = db.execute(
+                "SELECT job, trigger_job FROM auto_dispatch WHERE state = 'waiting' ORDER BY updated_at, job"
+            ).fetchall()
+            has_queue = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dispatch_queue'"
+            ).fetchone() is not None
+            for row in waiting:
+                job_id = row["job"]
+                job_row = db.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                if job_row is None or job_row["state"] != "claimed":
+                    continue
+                if has_queue:
+                    queued = db.execute(
+                        "SELECT 1 FROM dispatch_queue WHERE job = ? AND error IS NULL", (job_id,)
+                    ).fetchone()
+                    if queued is not None:
+                        continue
+                outcomes.append(_dispatch_dependent(db, repo, job_id, row["trigger_job"], retry=True))
+    return outcomes

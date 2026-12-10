@@ -105,6 +105,7 @@ def state(repo, config):
             db.execute("BEGIN")
             status = project.status(db)
             attempts.show_schedules(db, status["jobs"])
+            lifecycle.show_auto_dispatch(db, status["jobs"])
             merge_queue = lifecycle.queue_status(db, repo)
         merge_entries = {row["job"]: row for row in merge_queue["entries"]}
         completion_dates = {}
@@ -202,6 +203,12 @@ def state(repo, config):
                 if entry["state"] == "failed":
                     issues.append({"id": f"issue-{key}-schedule", "job": key,
                                    "state": "scheduled dispatch failed", "attempt_state": None})
+            if auto := job.get("auto_dispatch"):
+                jobs[-1]["auto_dispatch"] = {key: auto[key] for key in ("state", "reason")}
+                if auto["state"] in ("needs-route", "refused", "opt-out"):
+                    issues.append({"id": f"issue-{key}-auto-dispatch", "job": key,
+                                   "state": f"auto-dispatch {auto['state']}: {auto['reason']}",
+                                   "attempt_state": None})
             if job["state"] in ("failed", "claiming") or attempt_status.get("state") in (
                 "cancelled", "timed_out", "interrupted", "launch_failed",
             ):
@@ -783,6 +790,8 @@ def job_group(job):
     queue = job.get("dispatch_queue", {})
     if status in ("failed", "blocked") or job.get("verification_failed") or queue.get("state") == "failed":
         return "needs"
+    if job.get("auto_dispatch", {}).get("state") in ("needs-route", "refused") and status != "running":
+        return "needs"
     if job.get("attempt_state") in attempts.ACTIVE:
         return "working"
     if job.get("merge_queue") in lifecycle.QUEUE_ACTIVE:
@@ -904,6 +913,8 @@ def job_cards(data, *, job_pages=False):
         title = f'<span>{escape(job["title"])}</span>' if job["title"] != job["id"] else ""
         dependencies = (f'<p>Requires {escape(", ".join(job["depends_on"]))}</p>' if job["depends_on"] else "")
         activity = f'<p>Latest attempt · {escape(job["attempt_state"])}</p>' if job["attempt_state"] else ""
+        auto_info = (f'<p>Auto-dispatch · {escape(job["auto_dispatch"]["state"])} · {escape(job["auto_dispatch"]["reason"])}</p>'
+                     if job.get("auto_dispatch") else "")
         summary = f'<p class="job-description">{escape(job["summary"])}</p>' if job["summary"] else ""
         charts = f'<ul class="attempts-list" aria-label="Attempts">{"".join(history)}</ul>' if history else ""
         page_link = (f'<p class="job-page-link"><a href="/jobs/{job_id}">Open job page</a></p>'
@@ -915,7 +926,7 @@ def job_cards(data, *, job_pages=False):
             f'style="{style}"><span aria-hidden="true">{marker}</span> {status}</span>'
             f'<strong>{step}</strong></span><span class="job-meta">'
             f'{model_badge(provider, model)}{tokens}{elapsed_meta}{pr}</span></summary>'
-            f'<div class="details-body">{page_link}{summary}{activity}{dependencies}{charts}</div></details>'
+            f'<div class="details-body">{page_link}{summary}{activity}{auto_info}{dependencies}{charts}</div></details>'
         ))
     return cards, models_by_provider, comparison
 
@@ -1006,6 +1017,7 @@ def status_jobs(db):
         db.execute("BEGIN")
         jobs = project.status(db)["jobs"]
         attempts.show_schedules(db, jobs)
+        lifecycle.show_auto_dispatch(db, jobs)
     return jobs
 
 

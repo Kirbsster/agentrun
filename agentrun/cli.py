@@ -455,6 +455,7 @@ def run(args):
             db.execute("BEGIN")
             result = project.status(db)
             attempts.show_schedules(db, result["jobs"])
+            lifecycle.show_auto_dispatch(db, result["jobs"])
         if args.command == "inspect":
             entry = workspace.inspect(db, repo, args.job, result["jobs"])
             return entry, json.dumps(entry, indent=2)
@@ -469,6 +470,8 @@ def run(args):
                 line += f" · {attempts.queue_description(entry)}"
                 if entry["error"]:
                     line += f" · scheduled dispatch failed · {entry['error']}"
+            if auto := job.get("auto_dispatch"):
+                line += f" · auto-dispatch {auto['state']} · {auto['reason']}"
             jobs.append(line)
         return result, "\n".join([result["project"], *jobs])
 
