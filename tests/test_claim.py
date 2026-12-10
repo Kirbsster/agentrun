@@ -105,11 +105,17 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 args = sys.argv[1:]
 path = pathlib.Path(os.environ["FAKE_PR_FILE"])
 prs = json.loads(path.read_text()) if path.exists() else {}
-assert args[args.index("--repo") + 1] == "example/project"
+remote = os.environ["FAKE_REPO"]
+def git(*args):
+    return subprocess.check_output(["git", "-C", remote, *args], text=True).strip()
+
+if args[0] == "pr":
+    assert args[args.index("--repo") + 1] == "example/project"
 if args[:2] == ["pr", "list"]:
     branch = args[args.index("--head") + 1]
     print(json.dumps([prs[branch]] if branch in prs else []))
@@ -118,21 +124,25 @@ elif args[:2] == ["pr", "create"]:
     assert branch not in prs
     assert "--draft" in args
     assert args[args.index("--base") + 1] == "main"
-    remote = os.environ["FAKE_REPO"]
-    head = subprocess.check_output(["git", "-C", remote, "rev-parse", "refs/heads/" + branch], text=True).strip()
+    head = git("rev-parse", "refs/heads/" + branch)
     body = pathlib.Path(args[args.index("--body-file") + 1]).read_text()
     prs[branch] = {"number": len(prs) + 1, "url": "https://github.com/example/project/pull/1",
                    "body": body, "state": "OPEN", "isDraft": True,
                    "headRefOid": head, "isCrossRepository": False,
-                   "headRefName": branch, "baseRefName": "main", "mergedAt": None}
+                   "headRefName": branch, "baseRefName": "main", "mergedAt": None,
+                   "reviewDecision": "", "latestReviews": []}
     path.write_text(json.dumps(prs))
     # Simulate the request succeeding before the CLI loses the response.
     sys.exit(1)
 elif args[:2] in (["pr", "view"], ["pr", "edit"], ["pr", "ready"]):
     branch, pr = next((branch, row) for branch, row in prs.items() if row["number"] == int(args[2]))
     if args[1] == "view" and pr["state"] == "OPEN":
-        remote = os.environ["FAKE_REPO"]
-        pr["headRefOid"] = subprocess.check_output(["git", "-C", remote, "rev-parse", "refs/heads/" + branch], text=True).strip()
+        head = git("rev-parse", "refs/heads/" + branch)
+        move = os.environ.get("FAKE_MAIN_MOVE")
+        if move and pathlib.Path(move).exists() and "reviewDecision" in args[-1] and head != pr["headRefOid"]:
+            git("update-ref", "refs/heads/main", pathlib.Path(move).read_text().strip())
+            pathlib.Path(move).unlink()
+        pr["headRefOid"] = head
     if args[1] == "view":
         print(json.dumps(pr))
     if args[1] == "edit":
@@ -140,6 +150,39 @@ elif args[:2] in (["pr", "view"], ["pr", "edit"], ["pr", "ready"]):
     if args[1] == "ready":
         pr["isDraft"] = False
     path.write_text(json.dumps(prs))
+elif args[:5] == ["api", "--hostname", "github.com", "--method", "PUT"]:
+    number = int(args[5].split("/")[-2])
+    assert args[5] == f"repos/example/project/pulls/{number}/merge"
+    branch, pr = next((branch, row) for branch, row in prs.items() if row["number"] == number)
+    parent = git("rev-parse", "refs/heads/main")
+    head = git("rev-parse", "refs/heads/" + branch)
+    assert args[6:9] == ["-f", "sha=" + head, "-f"]
+    method = args[9].removeprefix("merge_method=")
+    assert len(args) == 10 and method in ("merge", "squash", "rebase")
+    assert pr["state"] == "OPEN" and not pr["isDraft"] and pr["reviewDecision"] != "CHANGES_REQUESTED"
+    assert not any(review["state"] == "CHANGES_REQUESTED" for review in pr["latestReviews"])
+    assert git("merge-base", head, parent) == parent
+    gate = os.environ.get("FAKE_MERGE_GATE")
+    if gate:
+        gate = pathlib.Path(gate)
+        gate.with_suffix(".pid").write_text(str(os.getppid()))
+        deadline = time.monotonic() + 15
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.025)
+        assert gate.exists()
+    tree = git("rev-parse", head + "^{tree}")
+    identity = dict(os.environ, GIT_AUTHOR_NAME="GitHub", GIT_AUTHOR_EMAIL="gh@example.invalid",
+                    GIT_COMMITTER_NAME="GitHub", GIT_COMMITTER_EMAIL="gh@example.invalid")
+    parents = ["-p", parent, "-p", head] if method == "merge" else ["-p", parent]
+    tip = head if method == "rebase" else subprocess.check_output(
+        ["git", "-C", remote, "commit-tree", tree, *parents, "-m", "Merge " + branch],
+        env=identity, text=True).strip()
+    git("update-ref", "refs/heads/main", tip, parent)
+    pr.update(state="MERGED", mergedAt="2026-12-05T20:00:00Z", headRefOid=head)
+    path.write_text(json.dumps(prs))
+    with path.with_suffix(".merges").open("a") as log:
+        print(json.dumps({"branch": branch, "base": parent, "head": head, "tip": tip, "method": method}), file=log)
+    print(json.dumps({"merged": True, "sha": tip}))
 else:
     sys.exit(2)
 """)
@@ -204,14 +247,14 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         self.assertEqual(run.returncode, code, run.stderr or run.stdout)
         return json.loads(run.stdout)
 
-    def brief(self, job, *, kind="code", scope=None, dependencies=None, attempt_limit=1, provider="codex"):
+    def brief(self, job, *, kind="code", scope=None, dependencies=None, attempt_limit=1, provider="codex", merge=None):
         spec = self.repo.parent / f"{job}.json"
         spec.write_text(json.dumps({
             "id": job, "title": "Test claim", "type": kind, "goal": "Check claim storage",
             "milestone": "first", "scope": "tests", "may_touch": scope or [],
             "depends_on": dependencies or [], "acceptance": ["Worktree created"],
             "attempt_limit": attempt_limit,
-        }))
+        } | ({"merge": merge} if merge else {})))
         args = ("--repo", str(self.repo))
         self.cli("plan", *args, "add", str(spec))
         self.cli("route", *args, job, "--provider", provider, "--model", "haiku" if provider == "claude" else "gpt-6.2-sol",
@@ -700,3 +743,268 @@ os.execv(git, [git, *args])
         returned = self.cli("collect", *args, "CLOUD")
         self.assertEqual(returned["state"], "returned")
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=owned["worktree"]), head)
+
+    def queue(self, action, *args):
+        return self.cli("merge-queue", "--repo", str(self.repo), action, *args)
+
+    def configure_merge_queue(self, *, mode="auto", method="merge", protected=()):
+        self.verifications = self.repo.parent / "verification.jsonl"
+        commands = []
+        for name in ("mandatory", "standard"):
+            script = (
+                "import json, pathlib, subprocess, sys\n"
+                "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+                "with open(sys.argv[1], 'a') as log:\n"
+                "    print(json.dumps([sys.argv[2], head]), file=log)\n"
+                "sys.exit(pathlib.Path('gate').exists() and pathlib.Path('src/FAIL.py').exists())\n"
+            )
+            commands.append({"id": name, "argv": [sys.executable, "-B", "-c", script,
+                                                 str(self.verifications), name]})
+        self.config = self.repo / ".agentrun/config.json"
+        self.config.write_text(json.dumps({
+            "merge": {"mode": mode, "method": method, "protected_paths": list(protected)},
+            "verification": {"mandatory": commands[:1], "profiles": {"standard": commands[1:]}, "flake_repeats": 1},
+        }))
+
+    def queued_fixture(self, job, *, merge=None):
+        name = f"src/{job}.py"
+        args = ("--repo", str(self.repo), job)
+        self.brief(job, scope=[name], merge=merge)
+        self.cli("claim", *args, code=1)
+        owned = self.cli("claim", *args)
+        worktree = Path(owned["worktree"])
+        (worktree / name).parent.mkdir(exist_ok=True)
+        (worktree / name).write_text("value = 42\n")
+        self.git("add", name, cwd=worktree)
+        self.git("commit", "-qm", f"Implement {job}", cwd=worktree)
+        with sqlite3.connect(self.repo / ".agentrun/state.sqlite3") as db:
+            db.execute("UPDATE jobs SET state = 'returned' WHERE id = ?", (job,))
+        checked = self.cli("verify", *args, "--override-worker-status", "Fixture")
+        self.assertEqual(checked["status"], "pass", checked)
+        ready = self.cli("ready", *args)
+        return owned | {"ready": ready}
+
+    def queue_merges(self):
+        path = self.pull_requests.with_suffix(".merges")
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def main_commit(self, path, text, *, publish=True):
+        target = self.repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text)
+        self.git("add", path)
+        self.git("commit", "-qm", f"Main changes {path}")
+        head = self.git("rev-parse", "HEAD")
+        if publish:
+            self.git("push", "-q", "origin", "main")
+        else:
+            # Put the object in the bare fixture without moving main yet.
+            self.git("push", "-q", "origin", "HEAD:refs/heads/fixture-later")
+        return head
+
+    def wait_until(self, predicate):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if value := predicate():
+                return value
+            time.sleep(0.05)
+        self.fail("Timed out waiting for merge queue")
+
+    def queue_states(self):
+        return {row["job"]: row for row in self.queue("status")["entries"]}
+
+    def project_states(self):
+        return {row["id"]: row["state"] for row in self.cli("status", "--repo", str(self.repo))["jobs"]}
+
+    def test_merge_queue_default_and_ready_opt_outs(self):
+        self.configure_merge_queue(mode="manual")
+        default = json.loads(self.config.read_text())
+        del default["merge"]
+        self.config.write_text(json.dumps(default))
+        self.assertNotIn("merge_queue", self.queued_fixture("DEFAULT")["ready"])
+        self.assertFalse(self.queue_states())
+        self.configure_merge_queue(protected=["src/PROTECT*.py"])
+        self.queued_fixture("PROTECTED")
+        self.queued_fixture("OPT_OUT", merge="manual")
+        entries = self.queue_states()
+        self.assertEqual({job: row["state"] for job, row in entries.items()},
+                         {"PROTECTED": "manual", "OPT_OUT": "manual"})
+        self.assertIn("protected path", entries["PROTECTED"]["reason"])
+        self.assertIn("opts out", entries["OPT_OUT"]["reason"])
+        self.assertFalse(self.queue("run")["paused"])
+        self.assertFalse(self.queue_merges())
+        self.assertTrue(all(state == "ready" for state in self.project_states().values()))
+
+    def test_merge_queue_pause_remove_resume_and_workspace(self):
+        self.configure_merge_queue()
+        self.assertTrue(self.queue("pause")["paused"])
+        self.queued_fixture("REMOVE")
+        self.queued_fixture("KEEP")
+        paused = self.queue("run")
+        self.assertEqual([row["job"] for row in paused["entries"]], ["REMOVE", "KEEP"])
+        self.queue("remove", "REMOVE")
+        page = Path(self.cli("workspace", "--repo", str(self.repo), "build")["file"]).read_text()
+        for content in ("Merge queue", "paused", "KEEP · queued", "REMOVE · removed"):
+            self.assertIn(content, page)
+        self.assertFalse(self.queue("resume")["paused"])
+        self.wait_until(lambda: self.project_states()["KEEP"] == "merged")
+        self.assertEqual(self.project_states()["REMOVE"], "ready")
+        self.assertEqual([row["branch"] for row in self.queue_merges()], ["codex/KEEP"])
+
+    def test_merge_queue_retests_if_main_moves_after_publication(self):
+        self.configure_merge_queue(method="squash")
+        self.queue("pause")
+        owned = self.queued_fixture("RACE")
+        first = self.main_commit("main-first", "first\n")
+        latest = self.main_commit("main-latest", "latest\n", publish=False)
+        marker = self.repo.parent / "move-main"
+        marker.write_text(latest)
+        self.env["FAKE_MAIN_MOVE"] = str(marker)
+
+        git_log = self.repo.parent / "git-argv.jsonl"
+        wrapper = self.repo.parent / "bin/git"
+        real_git = shutil.which("git")
+        wrapper.write_text(f"#!{sys.executable}\n" + """
+import json
+import os
+import sys
+if log := os.environ.get("FAKE_GIT_LOG"):
+    with open(log, "a") as stream:
+        print(json.dumps([os.getcwd(), sys.argv[1:]]), file=stream)
+os.execv(%r, ["git", *sys.argv[1:]])
+""" % real_git)
+        wrapper.chmod(0o700)
+        self.env["FAKE_GIT_LOG"] = str(git_log)
+        (self.repo / "main-first").write_text("dirty manager file\n")
+        (self.repo / "untracked-manager").write_text("preserve\n")
+        manager_state = self.git("status", "--porcelain=v1")
+        self.verifications.write_text("")
+        self.queue("resume")
+        self.wait_until(lambda: not self.queue_states())
+        self.assertEqual(self.project_states()["RACE"], "merged")
+        self.assertEqual(self.git("rev-parse", "HEAD"), latest)
+        self.assertEqual(self.git("status", "--porcelain=v1"), manager_state)
+        self.assertEqual((self.repo / "main-first").read_text(), "dirty manager file\n")
+        self.assertEqual((self.repo / "untracked-manager").read_text(), "preserve\n")
+        self.assertFalse(Path(owned["worktree"]).exists())
+        self.assert_branch_absent("refs/heads/codex/RACE", cwd=self.origin)
+        self.assert_branch_absent("refs/heads/codex/RACE", cwd=self.repo)
+
+        merges = self.queue_merges()
+        self.assertEqual([(row["base"], row["method"]) for row in merges], [(latest, "squash")])
+        checks = [json.loads(line) for line in self.verifications.read_text().splitlines()]
+        self.assertEqual([check[0] for check in checks], ["mandatory", "standard"] * 2)
+        self.assertEqual([self.git("rev-parse", f"{checks[i][1]}~2") for i in (0, 2)], [first, latest])
+        self.assertEqual(checks[-1][1], merges[0]["head"])
+        history = [json.loads(line) for line in git_log.read_text().splitlines()]
+        pushes = [argv for _, argv in history if "push" in argv]
+        ref = "refs/heads/codex/RACE"
+        self.assertEqual(len(pushes), 3)
+        self.assertIn(f"--force-with-lease={ref}:{owned['ready']['head']}", pushes[0])
+        self.assertIn(f"--force-with-lease={ref}:{checks[0][1]}", pushes[1])
+        self.assertTrue(all(any(arg.endswith(":" + ref) or arg == ref for arg in push) for push in pushes))
+        self.assertFalse(any(cwd == str(self.repo) and set(argv) & {"checkout", "reset", "rebase", "switch"}
+                             for cwd, argv in history))
+        self.assertTrue(any("moved before merge" in row["reason"] for row in self.queue("status")["recent"]))
+
+    def test_merge_queue_failures_do_not_stop_later_jobs(self):
+        self.configure_merge_queue()
+        self.main_commit("src/CONFLICT.py", "original\n")
+        self.queue("pause")
+        expected = {"CONFLICT": "Rebase failed", "FAIL": "Verification failed", "SCOPE": "Scope violation",
+                    "DRAFT": "draft", "REVIEW": "requested changes"}
+        jobs = {job: self.queued_fixture(job) for job in (*expected, "NEXT")}
+        with sqlite3.connect(self.repo / ".agentrun/state.sqlite3") as db:
+            spec = json.loads(db.execute("SELECT spec FROM jobs WHERE id = 'SCOPE'").fetchone()[0])
+            spec["leave_alone"] = ["src/SCOPE.py"]
+            db.execute("UPDATE jobs SET spec = ? WHERE id = 'SCOPE'", (json.dumps(spec),))
+        prs = json.loads(self.pull_requests.read_text())
+        prs["codex/DRAFT"]["isDraft"] = True
+        prs["codex/REVIEW"]["latestReviews"] = [{"state": "CHANGES_REQUESTED"}]
+        self.pull_requests.write_text(json.dumps(prs))
+        self.main_commit("src/CONFLICT.py", "conflicting main\n")
+        self.main_commit("gate", "fail this profile only for FAIL\n")
+        self.queue("resume")
+        self.wait_until(lambda: self.project_states()["NEXT"] == "merged")
+        self.assertEqual([row["branch"] for row in self.queue_merges()], ["codex/NEXT"])
+        states, entries = self.project_states(), self.queue_states()
+        for job, reason in expected.items():
+            with self.subTest(job=job):
+                self.assertEqual(states[job], "needs-attention")
+                self.assertEqual(entries[job]["state"], "needs-attention")
+                self.assertIn(reason, entries[job]["reason"])
+                self.assertEqual(self.git("rev-parse", "HEAD", cwd=jobs[job]["worktree"]),
+                                 jobs[job]["ready"]["head"])
+        events = [json.loads(line) for line in (self.repo / ".agentrun/metrics/events.jsonl").read_text().splitlines()]
+        self.assertEqual({event["job"] for event in events if event.get("decision") == "needs-attention"},
+                         set(expected))
+
+    def test_merge_queue_runners_serialize_and_use_previous_merge(self):
+        self.configure_merge_queue()
+        self.queue("pause")
+        self.queued_fixture("FIRST")
+        self.queued_fixture("SECOND")
+        gate = self.repo.parent / "allow-merge"
+        self.env["FAKE_MERGE_GATE"] = str(gate)
+        self.queue("resume")
+        self.wait_until(gate.with_suffix(".pid").exists)
+        with subprocess.Popen(
+            [sys.executable, "-B", "-m", "agentrun", "merge-queue", "--repo", str(self.repo), "run"],
+            env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as contender:
+            try:
+                self.assertEqual(self.queue_states()["SECOND"]["state"], "queued")
+                self.assertFalse(self.queue_merges())
+            finally:
+                gate.touch()
+            _, error = contender.communicate(timeout=15)
+            self.assertEqual(contender.returncode, 0, error)
+        self.assertEqual(self.project_states(), {"FIRST": "merged", "SECOND": "merged"})
+        first, second = self.queue_merges()
+        self.assertEqual((first["branch"], second["branch"]), ("codex/FIRST", "codex/SECOND"))
+        self.assertEqual(second["base"], first["tip"])
+
+    def test_merge_queue_recover_reconciles_crash_after_starting_merge(self):
+        self.configure_merge_queue()
+        self.queue("pause")
+        self.queued_fixture("CRASH")
+        self.queued_fixture("AFTER")
+        gate = self.repo.parent / "allow-merge"
+        self.env["FAKE_MERGE_GATE"] = str(gate)
+        self.queue("resume")
+        pidfile = gate.with_suffix(".pid")
+        self.wait_until(pidfile.exists)
+        pid = int(pidfile.read_text())
+        os.kill(pid, signal.SIGKILL)
+        try:
+            # The in-flight gh request still owns the lock after its parent dies.
+            self.assertFalse(self.cli("recover", "--repo", str(self.repo)))
+            self.assertEqual(self.queue_states()["AFTER"]["state"], "queued")
+        finally:
+            gate.touch()
+        self.wait_until(self.queue_merges)
+        def recovered():
+            result = self.cli("recover", "--repo", str(self.repo))
+            return next((row for row in result if row["job"] == "CRASH"), None)
+        self.assertIn("recovered · merged", self.wait_until(recovered)["recovery"])
+        self.wait_until(lambda: self.project_states()["AFTER"] == "merged")
+        self.assertEqual([row["branch"] for row in self.queue_merges()], ["codex/CRASH", "codex/AFTER"])
+
+    def test_merge_queue_ready_starts_runner_when_unpaused(self):
+        self.configure_merge_queue(method="rebase")
+        ready = self.queued_fixture("AUTOSTART")["ready"]
+        self.assertEqual(ready["merge_queue"]["state"], "queued")
+        self.wait_until(lambda: not self.queue_states())
+        self.assertEqual(self.project_states()["AUTOSTART"], "merged")
+        self.assertEqual([row["method"] for row in self.queue_merges()], ["rebase"])
+
+    def test_merge_queue_checks_protected_paths_again_after_enqueue(self):
+        self.configure_merge_queue()
+        self.queue("pause")
+        self.queued_fixture("LATE")
+        self.configure_merge_queue(protected=["src/LATE.py"])
+        self.queue("resume")
+        entry = self.wait_until(lambda: (row if (row := self.queue_states()["LATE"])["state"] == "manual" else None))
+        self.assertIn("protected path", entry["reason"])
+        self.assertEqual(self.project_states()["LATE"], "ready")
+        self.assertFalse(self.queue_merges())

@@ -1,16 +1,22 @@
-"""Publish verified branches and reconcile human merge or report acceptance."""
+"""Publish verified branches, serialize auto-merges and reconcile completed jobs."""
 
+import fcntl
 import hashlib
 import json
 import os
 import subprocess
 import tempfile
 import time
-from contextlib import closing
+import uuid
+from collections import deque
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import attempts, claim, policy, processes, project, verify
+from . import attempts, claim, policy, processes, project, records, verify
+
+QUEUE_ACTIVE = ("running", "merging", "confirming")
+QUEUE_ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
 
 
 def registry(repo, directory, job):
@@ -27,15 +33,15 @@ def marker(record):
     return f"<!-- agentrun-claim:{record['token']} -->"
 
 
-def pr_view(repo, record):
+def pr_view(repo, record, *, review=False):
     target, digest = claim.publication_target(repo)
     if target != record["github_repo"] or digest != record["origin_digest"]:
         raise ValueError("Origin changed since this claim was reserved")
     number = str(record["pr"]["number"])
-    pr = claim.invoke([
-        "gh", "pr", "view", number, "--repo", target, "--json",
-        "number,body,isDraft,state,headRefOid,headRefName,baseRefName,isCrossRepository,mergedAt",
-    ], repo, answer=True)
+    fields = "number,body,isDraft,state,headRefOid,headRefName,baseRefName,isCrossRepository,mergedAt"
+    if review:
+        fields += ",reviewDecision,latestReviews"
+    pr = claim.invoke(["gh", "pr", "view", number, "--repo", target, "--json", fields], repo, answer=True)
     if (pr.get("number") != record["pr"]["number"] or pr.get("headRefName") != record["branch"]
             or pr.get("baseRefName") != "main" or pr.get("isCrossRepository") is not False
             or marker(record) not in (pr.get("body") or "")):
@@ -43,9 +49,9 @@ def pr_view(repo, record):
     return pr
 
 
-def confirmed_pr_head(repo, record, head):
+def confirmed_pr_head(repo, record, head, **options):
     for attempt in range(6):
-        pr = pr_view(repo, record)
+        pr = pr_view(repo, record, **options)
         if pr.get("state") != "OPEN":
             raise ValueError("The claim PR is no longer open")
         if pr.get("headRefOid") == head:
@@ -62,10 +68,22 @@ def ready(db, repo, job):
     info = verify.details(db, job)
     if not info["branch"]:
         raise ValueError("Use accept for report-only jobs")
+    config = policy.merge_settings(repo)
     common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
     with claim.repository_lock(common) as directory:
+        row = project.get_job(db, job)
+        if row["state"] not in ("verified", "ready"):
+            raise ValueError("Verify the job before marking it ready")
+        spec = json.loads(row["spec"])
+        if config["mode"] == "auto" and "merge" in spec and spec["merge"] != "manual":
+            raise ValueError('Job merge must be "manual" when specified')
+        entry = queue_entry(db, job)
+        if entry and entry["state"] in QUEUE_ACTIVE:
+            raise ValueError("The merge queue is processing this job")
         path, record = registry(repo, directory, job)
         report, _ = verify.require_current(db, repo, directory, job, info)
+        if entry and entry["state"] == "queued" and entry["head"] != report["head"]:
+            raise ValueError("Remove the previous queue entry before marking a new head ready")
         pr = pr_view(repo, record)
         if pr.get("state") != "OPEN":
             raise ValueError("The claim PR is no longer open")
@@ -107,7 +125,9 @@ def ready(db, repo, job):
                 claim.invoke(["gh", "pr", "ready", number, "--repo", record["github_repo"]], repo)
         with db:
             db.execute("UPDATE jobs SET state = 'ready' WHERE id = ?", (job,))
-    return {"job": job, "state": "ready", "pr": info["pr"], "head": head}
+            queued = queue_ready(db, repo, job, spec, report, config)
+    result = {"job": job, "state": "ready", "pr": info["pr"], "head": head}
+    return result | {"merge_queue": queued} if queued else result
 
 
 def preserved(reason):
@@ -342,7 +362,7 @@ def finalize(db, repo, job, *, report_only):
                 _, record = registry(repo, directory, job)
                 pr = pr_view(repo, record)
                 if pr.get("state") != "MERGED" or not pr.get("mergedAt"):
-                    raise ValueError("GitHub has not confirmed a human merge")
+                    raise ValueError("GitHub has not confirmed a merge")
                 published = record.get("published_head", record["head"])
                 context = {key: record[key] for key in ("github_repo", "origin_digest")}
                 context.update(cleanup_head=published, published_head=published)
@@ -362,3 +382,394 @@ def finalize(db, repo, job, *, report_only):
         claim.record_path(repo, directory, job).unlink(missing_ok=True)
         cleanup(repo, info | context, result["cleanup"], save=save)
     return result
+
+
+def queue_initialized(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'merge_queue'"
+    ).fetchone() is not None
+
+
+def init_queue(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS merge_queue (
+        position INTEGER PRIMARY KEY AUTOINCREMENT,
+        job TEXT NOT NULL UNIQUE REFERENCES jobs(id),
+        head TEXT NOT NULL,
+        state TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        merging_head TEXT
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS merge_queue_control (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1), paused INTEGER NOT NULL
+    )""")
+
+
+def queue_entry(db, job):
+    if queue_initialized(db):
+        return db.execute("SELECT * FROM merge_queue WHERE job = ?", (job,)).fetchone()
+
+
+def queue_paused(db):
+    row = db.execute("SELECT paused FROM merge_queue_control WHERE singleton = 1").fetchone()
+    return bool(row and row["paused"])
+
+
+def queue_event(repo, job, decision, reason, **fields):
+    records.emit(repo, "merge_queue", uuid.uuid4().hex, job, decision=decision, reason=reason, **fields)
+
+
+def manual_reason(spec, changed, config):
+    if spec.get("merge") == "manual":
+        return "Job spec opts out of auto-merge"
+    if any(verify.matches(path, config["protected_paths"]) for path in changed):
+        return "Job diff touches a protected path"
+
+
+def queue_ready(db, repo, job, spec, report, config):
+    if config["mode"] != "auto":
+        return None
+    entry = queue_entry(db, job)
+    if entry and entry["state"] in ("queued", *QUEUE_ACTIVE):
+        return {"state": entry["state"], "reason": entry["reason"]}
+    init_queue(db)
+    reason = manual_reason(spec, report["changed_paths"], config)
+    state = "manual" if reason else "queued"
+    reason = reason or "Ready for re-verification"
+    db.execute("DELETE FROM merge_queue WHERE job = ?", (job,))
+    db.execute("INSERT INTO merge_queue(job, head, state, reason) VALUES (?, ?, ?, ?)",
+               (job, report["head"], state, reason))
+    queue_event(repo, job, state, reason, head=report["head"])
+    return {"state": state, "reason": reason}
+
+
+def queue_status(db, repo):
+    mode = policy.merge_settings(repo)["mode"]
+    paused, entries = False, []
+    if queue_initialized(db):
+        paused = queue_paused(db)
+        entries = [dict(row) for row in db.execute("""
+            SELECT q.job, q.state, q.reason FROM merge_queue q JOIN jobs j ON j.id = q.job
+            WHERE q.state != 'merged' AND (j.state != 'merged' OR q.state IN (?, ?, ?))
+            ORDER BY q.position
+        """, QUEUE_ACTIVE)]
+    recent = deque(maxlen=10)
+    path = Path(repo) / ".agentrun/metrics/events.jsonl"
+    if path.is_file() and not path.is_symlink():
+        with path.open("rb") as stream:
+            for line in stream:
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(event, dict) and event.get("event") == "merge_queue":
+                    recent.append({key: event.get(key) for key in ("job", "decision", "reason", "at")})
+    return {"mode": mode, "paused": paused, "entries": entries, "recent": list(reversed(recent))}
+
+
+def describe_queue(status):
+    state = "paused" if status["paused"] else status["mode"]
+    lines = [f"Merge queue · {state}"]
+    lines.extend(f"{row['job']} · {row['state']} · {row['reason']}" for row in status["entries"])
+    lines.extend(f"{row['job'] or 'Queue'} · {row['decision']} · {row['reason']}" for row in status["recent"])
+    return "\n".join(lines)
+
+
+def change_queue(db, repo, action, job=None):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        init_queue(db)
+        if action == "remove":
+            entry = queue_entry(db, job)
+            if not entry or entry["state"] != "queued":
+                raise ValueError("Only a waiting job can be removed from the merge queue")
+            db.execute("DELETE FROM merge_queue WHERE job = ?", (job,))
+            queue_event(repo, job, "removed", "Removed from the queue")
+        else:
+            paused = action == "pause"
+            if queue_paused(db) != paused:
+                db.execute("INSERT OR REPLACE INTO merge_queue_control VALUES (1, ?)", (paused,))
+                queue_event(repo, None, "paused" if paused else "resumed",
+                            "Queue paused" if paused else "Queue resumed")
+    return queue_status(db, repo)
+
+
+@contextmanager
+def queue_lock(common, *, wait):
+    # The kernel releases the lock when the last holder exits. Merge and Git write
+    # subprocesses inherit it so recover cannot race an orphaned mutation.
+    fd = os.open(Path(common) / "agentrun-merge-queue.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield None
+        else:
+            yield fd
+    finally:
+        os.close(fd)
+
+
+def update_queue(db, repo, job, state, reason, *, merging_head=None):
+    with db:
+        db.execute("UPDATE merge_queue SET state = ?, reason = ?, merging_head = ? WHERE job = ?",
+                   (state, reason, merging_head, job))
+        if state == "needs-attention":
+            db.execute("UPDATE jobs SET state = ? WHERE id = ? AND state = 'ready'", (state, job))
+        queue_event(repo, job, state, reason, **({"head": merging_head} if merging_head else {}))
+
+
+def queue_checkout(repo, info, head, generated):
+    worktree = Path(info["worktree"])
+    registrations = claim.worktrees(repo)
+    ref = f"refs/heads/{info['branch']}"
+    if (not info["branch"] or ref == "refs/heads/main" or worktree in (repo, next(iter(registrations), None))
+            or worktree.resolve() != worktree or f"branch {ref}" not in registrations.get(worktree, ())
+            or claim.git(worktree, "rev-parse", "--show-toplevel") != str(worktree)
+            or claim.git(worktree, "rev-parse", "--symbolic-full-name", "HEAD") != ref
+            or claim.git(worktree, "rev-parse", "HEAD") != head):
+        raise ValueError("Claim worktree or branch changed since readiness")
+    if not verify.clean(worktree, generated):
+        raise ValueError("Claim worktree contains local changes")
+    return worktree, ref
+
+
+def review_allows_merge(pr):
+    if pr.get("state") != "OPEN":
+        raise ValueError("Claim PR is no longer open")
+    if pr.get("isDraft") is not False:
+        raise ValueError("Claim PR is a draft")
+    reviews = pr.get("latestReviews") or []
+    if (pr.get("reviewDecision") == "CHANGES_REQUESTED"
+            or any(review.get("state") == "CHANGES_REQUESTED" for review in reviews)):
+        raise ValueError("Claim PR has requested changes")
+    if pr.get("reviewDecision") not in ("", None, "APPROVED", "REVIEW_REQUIRED") or "reviewDecision" not in pr:
+        raise ValueError("Could not confirm the PR review decision")
+
+
+def verify_queue_scope(repo, base, head, spec):
+    changed, _, merges, violations = verify.code_changes(repo, base, head, spec)
+    if violations:
+        raise ValueError(f"Scope violation (may_touch or leave_alone) in {len(violations)} changed paths")
+    if merges:
+        raise ValueError("Job history contains merge commits")
+    return changed
+
+
+def rebase_queue_head(repo, head, base, main, lock):
+    if base == main:
+        return head
+    with verify.scratch(repo, head) as checkout:
+        try:
+            claim.invoke(["git", "-c", "core.hooksPath=/dev/null", "-c", "rebase.updateRefs=false",
+                          "-c", "rerere.enabled=false", "-c", "commit.gpgSign=false", "rebase",
+                          "--no-autostash", "--no-rebase-merges", "--no-fork-point", "--onto", main, base],
+                         checkout, pass_fds=(lock,))
+        except ValueError as error:
+            raise ValueError("Rebase failed (conflict or Git error)") from error
+        return claim.git(checkout, "rev-parse", "HEAD")
+
+
+def current_main(repo):
+    ref = "refs/heads/main"
+    oid, _, returned_ref = claim.git(repo, "ls-remote", "--exit-code", "--heads", "origin", ref).partition("\t")
+    if returned_ref != ref or not verify.OID.fullmatch(oid):
+        raise ValueError("Could not confirm the current origin/main")
+    return oid
+
+
+def process_queue_job(db, repo, common, entry, lock):
+    job, head = entry["job"], entry["head"]
+    spec = json.loads(project.get_job(db, job)["spec"])
+    info = verify.details(db, job)
+    while True:
+        config = policy.merge_settings(repo)
+        if config["mode"] != "auto":
+            raise ValueError("Auto-merge was disabled while processing the job")
+        settings, commands = verify.verification_config(repo, spec)
+        generated = settings.get("generated", [])
+        with claim.repository_lock(common) as directory:
+            if project.get_job(db, job)["state"] != "ready":
+                raise ValueError("Job is no longer ready")
+            _, record = registry(repo, directory, job)
+            if record["branch"] != info["branch"] or record["worktree"] != info["worktree"]:
+                raise ValueError("Claim worktree or branch does not match the registry")
+            queue_checkout(repo, info, head, generated)
+            main = verify.fetch_main(repo)
+            base = claim.git(repo, "merge-base", head, main)
+            changed = verify_queue_scope(repo, base, head, spec)
+            if reason := manual_reason(spec, changed, config):
+                update_queue(db, repo, job, "manual", reason)
+                return
+            review_allows_merge(pr_view(repo, record, review=True))
+            if processes.run(["git", "merge-base", "--is-ancestor", info["base"], base], cwd=repo).returncode:
+                raise ValueError("Job no longer descends from the original claim base")
+
+        candidate = rebase_queue_head(repo, head, base, main, lock)
+        changed = verify_queue_scope(repo, main, candidate, spec)
+        if not changed:
+            raise ValueError("Rebased job has no changes")
+        if reason := manual_reason(spec, changed, config):
+            update_queue(db, repo, job, "manual", reason)
+            return
+        logs, suites = verify.run_profile(repo, candidate, main, settings, commands)
+        failures = verify.failing_suites(suites)
+        queue_event(repo, job, "verification-failed" if failures else "verified",
+                    "Re-ran the full verification profile", head=candidate, main=main, test_logs=logs,
+                    tests=[{"id": suite["id"], "status": suite["status"]} for suite in suites])
+        with claim.repository_lock(common) as directory:
+            if project.get_job(db, job)["state"] != "ready":
+                raise ValueError("Job is no longer ready")
+            if current_main(repo) != main:
+                queue_event(repo, job, "retry", "Origin/main moved during verification")
+                continue
+            if (policy.merge_settings(repo) != config or verify.verification_config(repo, spec)[0] != settings):
+                queue_event(repo, job, "retry", "Merge or verification policy changed")
+                continue
+            if failures:
+                checks = ", ".join(f"{suite['id']} ({suite['status']})" for suite in failures)
+                raise ValueError(f"Verification failed: {checks}")
+            path, record = registry(repo, directory, job)
+            published = record.get("published_head", record["head"])
+            if published != head:
+                raise ValueError("Published head changed since readiness")
+            review_allows_merge(pr_view(repo, record, review=True))
+            worktree, ref = queue_checkout(repo, info, head, generated)
+            if candidate != head:
+                claim.invoke(["git", "-c", "core.hooksPath=/dev/null", "reset", "--keep", candidate],
+                             worktree, pass_fds=(lock,))
+            claim.invoke(["git", "-c", "core.hooksPath=/dev/null", "push", "--no-follow-tags",
+                          "--recurse-submodules=no",
+                          f"--force-with-lease={ref}:{published}", "origin", f"{candidate}:{ref}"],
+                         repo, pass_fds=(lock,))
+            if candidate != head:
+                record["published_head"] = candidate
+                claim.store_record(path, record)
+                head = candidate
+            review_allows_merge(confirmed_pr_head(repo, record, candidate, review=True))
+            if (policy.merge_settings(repo) != config or verify.verification_config(repo, spec)[0] != settings):
+                queue_event(repo, job, "retry", "Merge or verification policy changed before merge")
+                continue
+            update_queue(db, repo, job, "merging", "Confirmed the verified PR head", merging_head=candidate)
+            if current_main(repo) != main:
+                update_queue(db, repo, job, "running", "Origin/main moved before merge; re-verifying")
+                continue
+
+            # The synchronous merge endpoint respects GitHub protections and never
+            # schedules a future merge. Its SHA condition is evaluated by GitHub.
+            endpoint = f"repos/{record['github_repo']}/pulls/{record['pr']['number']}/merge"
+            try:
+                result = claim.invoke(["gh", "api", "--hostname", "github.com", "--method", "PUT", endpoint,
+                                       "-f", f"sha={candidate}", "-f", f"merge_method={config['method']}"],
+                                      repo, answer=True, pass_fds=(lock,))
+            except ValueError as error:
+                raise ValueError("GitHub merge request failed") from error
+            if not isinstance(result, dict) or result.get("merged") is not True:
+                raise ValueError("GitHub declined to merge the verified PR")
+            update_queue(db, repo, job, "confirming", "GitHub accepted the merge request",
+                         merging_head=candidate)
+        complete_queue_job(db, repo, job)
+        return
+
+
+def complete_queue_job(db, repo, job):
+    result = finalize(db, repo, job, report_only=False)
+    row = project.get_job(db, job)
+    route = json.loads(row["route"]) if row["route"] else {}
+    records.emit(repo, "merge", verify.digest(result), job, status="merged",
+                 **{key: route.get(key) for key in ("provider", "model", "effort")})
+    update_queue(db, repo, job, "merged", "GitHub confirmed the merge and cleanup ran")
+
+
+def reconcile_queue_job(db, repo, common, entry, reason):
+    job = entry["job"]
+    if entry["state"] in ("merging", "confirming"):
+        if project.get_job(db, job)["state"] == "merged":
+            complete_queue_job(db, repo, job)
+            return
+        with claim.repository_lock(common) as directory:
+            _, record = registry(repo, directory, job)
+            pr = pr_view(repo, record)
+        if pr.get("state") == "MERGED" and pr.get("headRefOid") == entry["merging_head"]:
+            complete_queue_job(db, repo, job)
+            return
+        if entry["state"] == "confirming":
+            raise ValueError("GitHub accepted the merge but has not confirmed the merged head")
+    update_queue(db, repo, job, "needs-attention", reason)
+
+
+def launch_queue(db, repo):
+    if (not queue_initialized(db) or queue_paused(db) or policy.merge_settings(repo)["mode"] != "auto"
+            or db.execute("SELECT 1 FROM merge_queue WHERE state IN (?, ?, ?)", QUEUE_ACTIVE).fetchone()
+            or db.execute("SELECT 1 FROM merge_queue WHERE state = 'queued'").fetchone() is None):
+        return
+    try:
+        logs = attempts.private_directory(repo, "merge-queue")
+        processes.detach(attempts.script("agentrun.supervisor", "merge-queue", repo), cwd=repo,
+                         output=logs / "runner.log", env=attempts.module_env())
+    except (OSError, ValueError):
+        queue_event(repo, None, "launch-failed", "Could not start the detached queue runner")
+        raise
+
+
+def queue_failure_reason(error):
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "Queue command timed out"
+    if isinstance(error, OSError):
+        return f"Queue operation failed ({error.strerror or type(error).__name__})"
+    return str(error)
+
+
+def recover_queue(repo):
+    with closing(project.open_state(repo)) as db:
+        if (not queue_initialized(db)
+                or not db.execute("SELECT 1 FROM merge_queue WHERE state IN (?, ?, ?, ?)",
+                                  ("queued", *QUEUE_ACTIVE)).fetchone()):
+            return []
+        common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        recovered = []
+        with queue_lock(common, wait=False) as lock:
+            if lock is None:
+                return recovered
+            for entry in db.execute("SELECT * FROM merge_queue WHERE state IN (?, ?, ?)", QUEUE_ACTIVE).fetchall():
+                job = entry["job"]
+                try:
+                    reconcile_queue_job(db, repo, common, entry, "Queue runner was interrupted")
+                except QUEUE_ERRORS as error:
+                    queue_event(repo, job, "recovery-failed", "Could not reconcile the PR merge result")
+                    recovered.append({"job": job, "recovery": "merge queue recovery failed", "error": str(error)})
+                    return recovered
+                state = queue_entry(db, job)["state"]
+                recovered.append({"job": job, "recovery": f"merge queue recovered · {state}", "error": None})
+        launch_queue(db, repo)
+        return recovered
+
+
+def run_queue(repo):
+    with closing(project.open_state(repo)) as db:
+        if not queue_initialized(db) or policy.merge_settings(repo)["mode"] != "auto":
+            return queue_status(db, repo)
+        common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        with queue_lock(common, wait=True) as lock:
+            while policy.merge_settings(repo)["mode"] == "auto":
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if queue_paused(db):
+                        break
+                    if db.execute("SELECT 1 FROM merge_queue WHERE state IN (?, ?, ?)", QUEUE_ACTIVE).fetchone():
+                        break
+                    entry = db.execute("SELECT * FROM merge_queue WHERE state = 'queued' ORDER BY position LIMIT 1").fetchone()
+                    if not entry:
+                        break
+                    job = entry["job"]
+                    db.execute("UPDATE merge_queue SET state = 'running', reason = ? WHERE job = ?",
+                               ("Re-verifying against origin/main", job))
+                    queue_event(repo, job, "running", "Re-verifying against origin/main")
+                try:
+                    process_queue_job(db, repo, common, entry, lock)
+                except QUEUE_ERRORS as error:
+                    try:
+                        reconcile_queue_job(db, repo, common, queue_entry(db, job), queue_failure_reason(error))
+                    except QUEUE_ERRORS:
+                        queue_event(repo, job, "recovery-required", "Could not reconcile the PR merge result")
+                        break
+        return queue_status(db, repo)

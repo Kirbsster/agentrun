@@ -15,8 +15,8 @@ from pathlib import Path, PurePosixPath
 from . import processes, project
 
 
-def invoke(argv, cwd, *, answer=False):
-    completed = processes.run(argv, cwd=cwd)
+def invoke(argv, cwd, *, answer=False, pass_fds=()):
+    completed = processes.run(argv, cwd=cwd, pass_fds=pass_fds)
     if completed.returncode:
         # Remote diagnostics can contain credential-bearing URLs.
         operation = " ".join(argv[:3])

@@ -88,6 +88,10 @@ def parse_args(argv):
         project_command(name).add_argument("job")
     for name in ("workers", "recover"):
         project_command(name)
+    merge_queue = project_command("merge-queue").add_subparsers(dest="action", required=True)
+    for action in ("run", "status", "pause", "resume"):
+        add_command(merge_queue, action)
+    add_command(merge_queue, "remove").add_argument("job")
     wait = project_command("wait")
     wait.add_argument("job", nargs="?")
     wait.add_argument("--any", action="store_true", help="Wait for any attempt")
@@ -316,6 +320,7 @@ def run(args):
             return result, "\n".join(f"{row['job']} · {row['provider']} · {row['state']}" for row in result) or "No attempts"
         if args.command == "recover":
             result = attempts.recover(repo)
+            result.extend(lifecycle.recover_queue(repo))
             schedules = [f"{row['job']} · {row['recovery']}" + (f" · {row['error']}" if row["error"] else "")
                          for row in result if "recovery" in row]
             return result, "\n".join([f"Reconciled {len(result) - len(schedules)} attempts", *schedules])
@@ -363,6 +368,16 @@ def run(args):
         return result, description
     with closing(project.open_state(args.repo)) as db:
         repo = args.repo.resolve()
+        if args.command == "merge-queue":
+            if args.action == "run":
+                result = lifecycle.run_queue(repo)
+            elif args.action == "status":
+                result = lifecycle.queue_status(db, repo)
+            else:
+                result = lifecycle.change_queue(db, repo, args.action, getattr(args, "job", None))
+                if args.action == "resume":
+                    lifecycle.launch_queue(db, repo)
+            return result, lifecycle.describe_queue(result)
         if args.command == "retro":
             result = records.retrospective(repo, args.proposal)
             return result, json.dumps(result, indent=2)
@@ -428,7 +443,9 @@ def run(args):
             return result, f"{args.left} + {args.right} · trial merge {result['status']}"
         if args.command == "ready":
             result = lifecycle.ready(db, repo, args.job)
-            return result, f"{args.job} · ready · {result['pr']['url']}"
+            queued = result.get("merge_queue")
+            detail = f" · {queued['state']} · {queued['reason']}" if queued else ""
+            return result, f"{args.job} · ready · {result['pr']['url']}{detail}"
         if args.command in ("merged", "accept"):
             result = lifecycle.finalize(db, repo, args.job, report_only=args.command == "accept")
             note = f" · worktree {result['cleanup']}" if result["cleanup"] else ""
@@ -456,6 +473,7 @@ def update_outputs(args, result):
     changes = {"init", "route", "brief", "claim", "dispatch", "followup", "retry", "escalate", "collect", "cancel", "recover",
                "verify", "ready", "merged", "accept", "lesson", "handoff"}
     if (command not in changes and not (command == "plan" and args.action in ("add", "edit"))
+            and not (command == "merge-queue" and args.action != "status")
             and not (command == "feedback" and args.action in ("import", "resolve"))):
         return
     repo = args.repo.resolve()
@@ -496,6 +514,9 @@ def update_outputs(args, result):
             fields["worker_status_override_reason"] = result.get("worker_status_override_reason")
     event = "return_reparsed" if command == "collect" and result.get("previous_collection") else events[command]
     records.emit(repo, event, key, job, **fields)
+    if command == "ready" and result.get("merge_queue", {}).get("state") == "queued":
+        with closing(project.open_state(repo)) as db:
+            lifecycle.launch_queue(db, repo)
     workspace.snapshot(repo)
 
 

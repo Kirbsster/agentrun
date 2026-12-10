@@ -197,10 +197,19 @@ def refresh_workspace(repo):
         print(f"agentrun supervisor: state saved, workspace refresh failed: {error}", file=sys.stderr)
 
 
+def merge_queue(repo):
+    from . import lifecycle
+
+    lifecycle.run_queue(repo)
+    refresh_workspace(repo)
+    return 0
+
+
 def main():
     operation, repo, *args = sys.argv[1:]
     try:
-        return {"execute": execute, "supervise": supervise, "queue": wait_for_dispatch}[operation](Path(repo), *args)
+        return {"execute": execute, "supervise": supervise, "queue": wait_for_dispatch,
+                "merge-queue": merge_queue}[operation](Path(repo), *args)
     except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
         print(f"agentrun supervisor: {error}", file=sys.stderr)
         return 125

@@ -343,6 +343,53 @@ supervisors. `agentrun recover` marks a dead supervisor's attempt interrupted, a
 a still-identifiable owned worker group. It does not relaunch the job. Logs and metrics remain
 under `.agentrun/logs/` and `.agentrun/metrics/`.
 
+### Automatic merge queue
+
+Projects use human merges by default (`merge.mode: "manual"`). To enable the merge queue,
+add a `merge` object to the project's `.agentrun/config.json`.
+
+```json
+{
+  "merge": {
+    "mode": "auto",
+    "method": "merge",
+    "protected_paths": [".github/workflows/**"],
+    "require_clean_main": true
+  }
+}
+```
+
+With auto mode, `agentrun ready JOB` queues eligible code jobs and starts a detached
+runner. The runner takes one job at a time, rebases it onto the latest `origin/main`,
+checks scope, and runs the job's full configured verification profile, including mandatory
+checks. It publishes the verified job head with a force-with-lease push and confirms the
+head in GitHub. If main advanced, it rebases and verifies again. It requests an immediate,
+head-matched GitHub merge using `merge.method` (`merge` by default, `squash`, or `rebase`)
+and runs the existing merged cleanup. GitHub still enforces repository protections.
+Rebases and tests use temporary worktrees. The queue keeps the manager checkout untouched
+for either value of `merge.require_clean_main`, which defaults to `true`.
+
+Jobs that touch a repository-relative glob in `merge.protected_paths`, or set
+`"merge": "manual"` in the job spec, stay ready for the human. A conflict, verification
+failure, draft, or requested changes leaves the job in `needs-attention` with a reason.
+After addressing the reason, run `agentrun verify JOB` and `agentrun ready JOB` again.
+Managers still never merge by hand. For a human merge in an auto project, pause the queue
+and wait for its current job to finish before merging. Resume the queue afterward.
+
+```sh
+agentrun merge-queue status
+agentrun merge-queue pause
+agentrun merge-queue remove JOB
+agentrun merge-queue resume
+agentrun merge-queue run
+```
+
+Pause prevents the runner from starting another job. Remove takes a waiting job out of the
+queue and leaves it ready. Resume starts a detached runner, and run drains the queue in the
+foreground. Use `agentrun recover` after an interruption to reconcile the in-flight job
+and restart pending work. The workspace shows queue status and recent decisions, which
+are recorded in `.agentrun/metrics/events.jsonl`.
+
 ## Workspace
 
 `agentrun workspace build` writes a self-contained HTML snapshot. Enable approved project
