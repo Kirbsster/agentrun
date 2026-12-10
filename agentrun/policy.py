@@ -2,15 +2,17 @@
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import quota
 
+DEFAULT_MERGE = {"mode": "manual", "method": "merge", "protected_paths": [], "require_clean_main": True}
 DEFAULT_PROJECT = {
     "project_concurrency": 2,
     "workers": {},
     "verification": {"profiles": {"standard": []}, "mandatory": [], "generated": [], "known_flaky": []},
     "workspace": {"publish_interval_seconds": 300, "public_jobs": {}, "designs": {}},
+    "merge": DEFAULT_MERGE,
 }
 DEFAULT_SHARED = {
     "global_concurrency": 4,
@@ -37,6 +39,27 @@ def read(path, defaults):
 
 def settings(repo):
     return read(Path(repo) / ".agentrun" / "config.json", DEFAULT_PROJECT)
+
+
+def merge_settings(repo):
+    config = settings(repo)["merge"]
+    if not isinstance(config, dict):
+        raise ValueError("merge must be an object")
+    config = DEFAULT_MERGE | config
+    if config["mode"] not in ("manual", "auto"):
+        raise ValueError("merge.mode must be manual or auto")
+    if config["method"] not in ("merge", "squash", "rebase"):
+        raise ValueError("merge.method must be merge, squash or rebase")
+    if type(config["require_clean_main"]) is not bool:
+        raise ValueError("merge.require_clean_main must be a boolean")
+    paths = config["protected_paths"]
+    if not isinstance(paths, list) or any(
+        not isinstance(path, str) or not path.strip() or "\0" in path or "\\" in path
+        or PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts
+        or not PurePosixPath(path).parts for path in paths
+    ):
+        raise ValueError("merge.protected_paths must contain repository-relative globs")
+    return config
 
 
 def shared():

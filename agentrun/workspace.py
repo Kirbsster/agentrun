@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import adapters, attempts, feedback, policy, project, provider_quota, quota, records
+from . import adapters, attempts, feedback, lifecycle, policy, project, provider_quota, quota, records
 
 
 GITHUB_PR = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+")
@@ -105,6 +105,8 @@ def state(repo, config):
             db.execute("BEGIN")
             status = project.status(db)
             attempts.show_schedules(db, status["jobs"])
+            merge_queue = lifecycle.queue_status(db, repo)
+        merge_entries = {row["job"]: row for row in merge_queue["entries"]}
         completion_dates = {}
         completion_times = {}
         if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'completions' AND type = 'table'").fetchone():
@@ -206,7 +208,14 @@ def state(repo, config):
                 issues.append({"id": f"issue-{key}", "job": key, "state": job["state"],
                                "attempt_state": attempt_status.get("state")})
             if job["state"] == "ready":
-                issues.append({"id": f"issue-{key}-merge", "job": key, "state": "awaiting human merge",
+                entry = merge_entries.get(key)
+                if entry and entry["state"] in ("queued", *lifecycle.QUEUE_ACTIVE):
+                    jobs[-1]["merge_queue"] = entry["state"]
+                else:
+                    issues.append({"id": f"issue-{key}-merge", "job": key, "state": "awaiting human merge",
+                                   "attempt_state": None})
+            if job["state"] == "needs-attention":
+                issues.append({"id": f"issue-{key}-merge", "job": key, "state": "merge needs attention",
                                "attempt_state": None})
             if attempt_status.get("needs_external_confirmation"):
                 issues.append({"id": f"issue-{key}-handoff", "job": key,
@@ -256,6 +265,7 @@ def state(repo, config):
         "milestones": list(milestone_counts.values()),
         "complete": sum(job["state"] in ("merged", "accepted") for job in jobs),
         "metrics": records.workspace_summary(repo),
+        "merge_queue": merge_queue,
         "feedback_open": len(outstanding_feedback),
     }
 
@@ -736,6 +746,8 @@ def job_status(job, pr_number, working_elapsed):
     if job.get("needs_external_confirmation"):
         return "waiting", "!", "Waiting for you", "Confirm the external session"
     if state == "ready":
+        if job.get("merge_queue"):
+            return "scheduled", "○", "Merge queue", job["merge_queue"]
         step = f"Merge PR #{pr_number}" if pr_number else "Merge the pull request"
         return "waiting", "!", "Waiting for you", step
     if state == "briefed":
@@ -745,7 +757,7 @@ def job_status(job, pr_number, working_elapsed):
         return "scheduled", "○", "Queued", html.escape(attempts.queue_description(entry))
     if state == "claiming" or job.get("attempt_state") in attempts.ACTIVE:
         return "working", "▶", "Working", working_elapsed
-    if state == "failed" or job.get("verification_failed") or job.get("dispatch_queue", {}).get("state") == "failed":
+    if state in ("failed", "needs-attention") or job.get("verification_failed") or job.get("dispatch_queue", {}).get("state") == "failed":
         return "manager", "◆", "Manager action", "Review failure"
     if state in ("returned", "running"):
         return "manager", "◆", "Manager action", "Collect and verify"
@@ -757,7 +769,7 @@ def job_status(job, pr_number, working_elapsed):
 
 
 GROUPS = (("needs", "Needs you"), ("working", "Working"), ("next", "Up next"), ("done", "Done"))
-NEEDS_STATES = ("returned", "collected", "verified", "ready", "failed", "blocked")
+NEEDS_STATES = ("returned", "collected", "verified", "ready", "failed", "blocked", "needs-attention")
 WORKING_STATES = ("claiming", "claimed", "queued", "running")
 
 
@@ -773,6 +785,10 @@ def job_group(job):
         return "needs"
     if job.get("attempt_state") in attempts.ACTIVE:
         return "working"
+    if job.get("merge_queue") in lifecycle.QUEUE_ACTIVE:
+        return "working"
+    if job.get("merge_queue") == "queued":
+        return "next"
     if status in NEEDS_STATES or status == "running":
         return "needs"
     if status in WORKING_STATES:
@@ -937,6 +953,18 @@ def render(data, *, job_pages=False):
     metrics = data["metrics"]
     percent = round(100 * data["complete"] / len(data["jobs"])) if data["jobs"] else 0
     tokens_link = '<a href="/tokens">Token usage</a>' if job_pages else ""
+    merge_panel = ""
+    if queue := data.get("merge_queue"):
+        if queue["mode"] == "auto" or queue["entries"] or queue["recent"]:
+            merge_state = "paused" if queue["paused"] else queue["mode"]
+            entries = items([escape(f"{row['job']} · {row['state']} · {row['reason']}")
+                             for row in queue["entries"]])
+            decisions = items([escape(f"{row['job'] or 'Queue'} · {row['decision']} · {row['reason']}")
+                               for row in queue["recent"]])
+            merge_panel = (
+                f'<section class="panel"><h2>Merge queue</h2><p>{merge_state}</p>{entries}'
+                f'<details><summary>Recent decisions</summary>{decisions}</details></section>'
+            )
     body = f"""<h1>{title}</h1>
 {render_quota(data, model_legend)}
 <section class="panel progress">
@@ -951,6 +979,7 @@ def render(data, *, job_pages=False):
 {render_groups(cards) or "<p>No jobs planned</p>"}
 </section>
 <div class="workspace-sidebar">
+{merge_panel}
 <section class="panel"><h2>Active workers</h2>{workers}</section>
 <section class="panel"><h2>Issues</h2>{issues or "<p>None</p>"}
 <p>{data.get("feedback_open", 0)} artifact comments to review</p>
@@ -999,6 +1028,8 @@ def inspect(db, repo, job_id, jobs=None):
             entry["attempt"] = attempts.summary(row)
             entry["result"] = json.loads(row["result"]) if row["result"] else None
     entry["verification"] = verification_report(db, job_id)
+    if queued := lifecycle.queue_entry(db, job_id):
+        entry["merge_queue"] = {key: queued[key] for key in ("state", "reason")}
     return entry
 
 
@@ -1245,6 +1276,8 @@ def render_job(page):
         merge_state = f"Merged {escape(str(completion['merged_at']))}"
     elif completion.get("accepted_at"):
         merge_state = f"Report accepted {escape(str(completion['accepted_at']))}"
+    elif queued := job.get("merge_queue"):
+        merge_state = escape(f"{queued['state']} · {queued['reason']}")
     elif job["state"] == "ready":
         merge_state = "Awaiting human merge"
     elif job["state"] in ("merged", "accepted"):

@@ -17,6 +17,7 @@ from pathlib import Path
 from . import attempts, claim, policy, processes, project
 
 OID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+VERIFIABLE_STATES = ("returned", "verified", "ready", "needs-attention")
 
 
 def init_schema(db):
@@ -74,6 +75,21 @@ def history(repo, base, head):
     return sorted(touched), merge_commits
 
 
+def code_changes(repo, base, head, spec):
+    changed = paths(repo, base, head)
+    touched, merges = history(repo, base, head)
+    violations = [
+        path for path in sorted(set(changed) | set(touched)) if not matches(path, spec["may_touch"])
+        or matches(path, spec["leave_alone"]) or path.split("/", 1)[0] in (".git", ".agentrun")
+    ]
+    return changed, touched, merges, violations
+
+
+def fetch_main(repo):
+    claim.git(repo, "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
+    return claim.git(repo, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+
+
 def refs(repo, directory, info):
     relative = Path(info["worktree"])
     registration = claim.worktrees(repo).get(relative, set())
@@ -82,8 +98,7 @@ def refs(repo, directory, info):
     if relative.is_symlink() or expected not in registration:
         raise ValueError("Worktree no longer matches its claim")
     head = claim.git(relative, "rev-parse", "HEAD")
-    claim.git(repo, "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")
-    main = claim.git(repo, "rev-parse", "--verify", "refs/remotes/origin/main^{commit}")
+    main = fetch_main(repo)
     others = {}
     if branch:
         for path in sorted(directory.glob("*.json")):
@@ -241,6 +256,16 @@ def test_suite(repo, head, main, command, settings, directory):
     return report
 
 
+def run_profile(repo, head, main, settings, commands):
+    directory = attempts.private_directory(repo, f"verify-{uuid.uuid4().hex}")
+    suites = [test_suite(repo, head, main, command, settings, directory) for command in commands]
+    return str(directory.relative_to(repo)), suites
+
+
+def failing_suites(suites):
+    return [suite for suite in suites if suite["status"] not in ("pass", "flake")]
+
+
 def worker_succeeded(status, successes):
     if not isinstance(status, str):
         return False
@@ -261,7 +286,7 @@ def verify(db, repo, job, *, override_worker_status=None):
             raise ValueError("Worker status override reason cannot be empty")
         override_worker_status = override_worker_status.strip()
     row = project.get_job(db, job)
-    if row["state"] not in ("returned", "verified", "ready"):
+    if row["state"] not in VERIFIABLE_STATES:
         raise ValueError("Collect a valid worker reply before verification")
     spec = json.loads(row["spec"])
     settings, commands = verification_config(repo, spec)
@@ -283,12 +308,9 @@ def verify(db, repo, job, *, override_worker_status=None):
         worktree, head, main, others = refs(repo, directory, info)
         generated = settings.get("generated", [])
         base = claim.git(repo, "merge-base", head, main)
-        changed = paths(repo, base, head) if info["branch"] else []
-        touched, merges_in_history = history(repo, base, head) if info["branch"] else ([], [])
-        violations = [
-            path for path in sorted(set(changed) | set(touched)) if not matches(path, spec["may_touch"])
-            or matches(path, spec["leave_alone"]) or path.split("/", 1)[0] in (".git", ".agentrun")
-        ]
+        changed, touched, merges_in_history, violations = (
+            code_changes(repo, base, head, spec) if info["branch"] else ([], [], [], [])
+        )
         pristine = clean(worktree, generated if info["branch"] else ())
         original_present = processes.run(["git", "merge-base", "--is-ancestor", info["base"], base], cwd=repo).returncode == 0
         merges = {name: merge_check(db, repo, head, commit) for name, commit in
@@ -297,21 +319,19 @@ def verify(db, repo, job, *, override_worker_status=None):
             bool(changed) and all(check["status"] == "clean" for check in merges.values())
             if info["branch"] else head == info["head"]
         )
-    test_log = attempts.private_directory(repo, f"verify-{uuid.uuid4().hex}") if mandatory_git and status_accepted else None
-    suites = [test_suite(repo, head, main, command, settings, test_log) for command in commands] if test_log else []
+    test_log, suites = (run_profile(repo, head, main, settings, commands)
+                        if mandatory_git and status_accepted else (None, []))
     with claim.repository_lock(common) as directory:
         _, last_head, last_main, last_others = refs(repo, directory, info)
         stable = (head, main, others) == (last_head, last_main, last_others)
         final_clean = clean(worktree, generated if info["branch"] else ())
-        good = stable and final_clean and mandatory_git and status_accepted and all(
-            suite["status"] in ("pass", "flake") for suite in suites
-        )
+        good = stable and final_clean and mandatory_git and status_accepted and not failing_suites(suites)
         report = {
             "job": job, "status": "pass" if good else "fail", "head": head, "base": base, "main": main,
             "open_branches": others, "profile": spec["verification_profile"], "policy": digest(settings),
             "environment": {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version(),
                             "commands": [command["id"] for command in commands]},
-            "test_logs": str(test_log.relative_to(repo)) if test_log else None,
+            "test_logs": test_log,
             "clean": pristine and final_clean, "refs_stable": stable,
             "claim_base_preserved": original_present, "worker_reported_success": worker_passed,
             "worker_status_overridden": override_used, "worker_status_override_reason": override_reason,
@@ -320,7 +340,7 @@ def verify(db, repo, job, *, override_worker_status=None):
         }
         with db:
             db.execute("BEGIN IMMEDIATE")
-            if project.get_job(db, job)["state"] not in ("returned", "verified", "ready"):
+            if project.get_job(db, job)["state"] not in VERIFIABLE_STATES:
                 raise ValueError("Job state changed during verification")
             db.execute("INSERT INTO verification VALUES (?, ?) ON CONFLICT(job) DO UPDATE SET report = excluded.report",
                        (job, project.json_text(report)))
@@ -386,7 +406,7 @@ def trial_merge(db, repo, left, right, profile):
         claims = [details(db, key) for key in (left, right)]
         if any(not info["branch"] for info in claims):
             raise ValueError("Trial merges require two code claims")
-        if any(row["state"] not in ("returned", "verified", "ready") for row in job_rows):
+        if any(row["state"] not in VERIFIABLE_STATES for row in job_rows):
             raise ValueError("Collect both jobs before testing their trial merge")
         settings, commands = verification_config(repo, {"type": "code", "verification_profile": profile})
         claim.git(repo, "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main")

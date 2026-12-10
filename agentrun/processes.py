@@ -10,12 +10,12 @@ from contextlib import contextmanager
 MAX_RESPONSE = 4 * 1024 * 1024
 
 
-def run(argv, *, cwd=None, timeout=60, env=None, inherit=True):
+def run(argv, *, cwd=None, timeout=60, env=None, inherit=True, pass_fds=()):
     base = dict(os.environ) if inherit else {}
     env = base | {"GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1"} | (env or {})
     return subprocess.run(
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False, pass_fds=pass_fds,
     )
 
 

@@ -62,8 +62,15 @@ Artifact hand-off in step 6.
    replied non-success despite valid committed work, which still enforces all Git, scope, and test
    checks), then `agentrun ready JOB` after a passing report if the result is a code change. For a
    verified report with a job-local artifact, use `agentrun accept JOB`.
-5. Ask the human to merge the ready PR. Call `agentrun merged JOB` after the merge. The runner
-   checks the original PR and preserves a dirty or unrecognized worktree.
+5. With the default `merge.mode: "manual"`, ask the human to merge the ready PR and call
+   `agentrun merged JOB` afterward. With `merge.mode: "auto"`, readiness queues eligible
+   code jobs for serial rebase, full verification, merge, and cleanup. Managers still never
+   merge by hand. Jobs touching `merge.protected_paths` or specifying `"merge": "manual"`
+   stay ready for the human. Before a human merge in an auto project, pause the queue with
+   `agentrun merge-queue pause` and wait for the active job to finish. Confirm the human merge
+   with `agentrun merged JOB`, then resume the queue. Check `agentrun merge-queue status` or
+   the workspace for the queue and its decisions. Address any `needs-attention` reason before
+   verifying and marking the job ready again.
 6. Record observations with `agentrun lesson add "text" --job JOB --tag process`. Use
    `agentrun workspace build` for the shareable snapshot and `agentrun workspace publish`
    for the private Artifact hand-off. Check access in the Artifact UI before recording a publish.
