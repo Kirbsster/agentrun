@@ -22,6 +22,37 @@ QUEUE_ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
 AUTO_DISPATCH_ERRORS = (*QUEUE_ERRORS, sqlite3.Error)
 
 
+def verify_job(db, repo, job, *, override_worker_status=None):
+    """Run verification, also admitting a no-reply attempt under an explicit worker status override."""
+    admitted = (override_worker_status is not None and override_worker_status.strip()
+                and admit_no_reply(db, repo, job))
+    try:
+        return verify.verify(db, repo, job, override_worker_status=override_worker_status)
+    except BaseException:
+        if admitted:
+            with db:
+                db.execute("UPDATE jobs SET state = 'failed' WHERE id = ? AND state = 'returned'", (job,))
+        raise
+
+
+def admit_no_reply(db, repo, job):
+    row = project.get_job(db, job)
+    if row["state"] != "failed" or json.loads(row["spec"])["type"] != "code":
+        return False
+    with closing(attempts.connect()) as shared:
+        attempt = attempts.latest(shared, repo, job)
+    result = json.loads(attempt["result"]) if attempt is not None and attempt["result"] else None
+    if result is None or result.get("reply") is not None:
+        return False
+    info = verify.details(db, job)
+    diff = processes.run(["git", "diff", "--quiet", info["head"], "HEAD", "--"], cwd=info["worktree"])
+    if diff.returncode != 1:
+        raise ValueError("The attempt left no reply and no committed work to verify")
+    with db:
+        db.execute("UPDATE jobs SET state = 'returned' WHERE id = ? AND state = 'failed'", (job,))
+    return True
+
+
 def registry(repo, directory, job):
     path = claim.record_path(repo, directory, job)
     if not path.is_file() or path.is_symlink():

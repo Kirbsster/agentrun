@@ -106,6 +106,7 @@ def state(repo, config):
             status = project.status(db)
             attempts.show_schedules(db, status["jobs"])
             lifecycle.show_auto_dispatch(db, status["jobs"])
+            attempts.show_failures(repo, status["jobs"])
             merge_queue = lifecycle.queue_status(db, repo)
         merge_entries = {row["job"]: row for row in merge_queue["entries"]}
         completion_dates = {}
@@ -203,8 +204,11 @@ def state(repo, config):
                 if entry["state"] == "failed":
                     issues.append({"id": f"issue-{key}-schedule", "job": key,
                                    "state": "scheduled dispatch failed", "attempt_state": None})
+            if reason := job.get("failure_reason"):
+                jobs[-1]["failure_reason"] = reason
+                issues.append({"id": f"issue-{key}-reply", "job": key, "state": reason, "attempt_state": None})
             if auto := job.get("auto_dispatch"):
-                jobs[-1]["auto_dispatch"] = {key: auto[key] for key in ("state", "reason")}
+                jobs[-1]["auto_dispatch"] ={key: auto[key] for key in ("state", "reason")}
                 if auto["state"] in ("needs-route", "refused", "opt-out") and job["state"] in ("planned", "briefed", "claimed"):
                     issues.append({"id": f"issue-{key}-auto-dispatch", "job": key,
                                    "state": f"auto-dispatch {auto['state']}: {auto['reason']}",
@@ -915,6 +919,8 @@ def job_cards(data, *, job_pages=False):
         activity = f'<p>Latest attempt · {escape(job["attempt_state"])}</p>' if job["attempt_state"] else ""
         auto_info = (f'<p>Auto-dispatch · {escape(job["auto_dispatch"]["state"])} · {escape(job["auto_dispatch"]["reason"])}</p>'
                      if job.get("auto_dispatch") else "")
+        if job.get("failure_reason"):
+            activity += f'<p>Failure · {escape(job["failure_reason"])}</p>'
         summary = f'<p class="job-description">{escape(job["summary"])}</p>' if job["summary"] else ""
         charts = f'<ul class="attempts-list" aria-label="Attempts">{"".join(history)}</ul>' if history else ""
         page_link = (f'<p class="job-page-link"><a href="/jobs/{job_id}">Open job page</a></p>'
@@ -1012,12 +1018,13 @@ ATTEMPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 JOB_PATH = re.compile(r"/jobs/([^/]*?)(\.json)?")
 
 
-def status_jobs(db):
+def status_jobs(db, repo):
     with db:
         db.execute("BEGIN")
         jobs = project.status(db)["jobs"]
         attempts.show_schedules(db, jobs)
         lifecycle.show_auto_dispatch(db, jobs)
+    attempts.show_failures(repo, jobs)
     return jobs
 
 
@@ -1030,7 +1037,7 @@ def verification_report(db, job_id):
 
 def inspect(db, repo, job_id, jobs=None):
     """Return the `agentrun inspect` record for one job without writing project state."""
-    jobs = status_jobs(db) if jobs is None else jobs
+    jobs = status_jobs(db, repo) if jobs is None else jobs
     entry = next((job for job in jobs if job["id"] == job_id), None)
     if entry is None:
         raise ValueError(f"Unknown job {job_id}")
@@ -1097,7 +1104,7 @@ def job_page_data(repo, job_id):
         return None
     config = read_settings(repo)
     with closing(project.open_state(repo)) as db:
-        jobs = status_jobs(db)
+        jobs = status_jobs(db, repo)
         if not any(job["id"] == job_id for job in jobs):
             return None
         entry = inspect(db, repo, job_id, jobs)
