@@ -125,14 +125,14 @@ def latest(db, repo, job):
     ).fetchone()
 
 
-def finish(db, attempt, state, exit_code=None):
+def finish(db, attempt, state, exit_code=None, *, retry_auto_dispatch=True):
     with db:
         row = db.execute("SELECT repo FROM attempts WHERE id = ?", (attempt,)).fetchone()
         cursor = db.execute(f"""
             UPDATE attempts SET state = ?, exit_code = ?, finished = ?
             WHERE id = ? AND state IN {ACTIVE_SQL}
         """, (state, exit_code, time.time(), attempt))
-    if cursor.rowcount and row is not None:
+    if retry_auto_dispatch and cursor.rowcount and row is not None:
         from . import lifecycle
 
         try:
@@ -705,6 +705,13 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             db.execute("UPDATE project.jobs SET state = 'running' WHERE id = ?", (job,))
             if queued is not None:
                 db.execute("DELETE FROM project.dispatch_queue WHERE job = ?", (job,))
+            if (waiter is None and db.execute(
+                "SELECT 1 FROM project.sqlite_master WHERE type='table' AND name='auto_dispatch'"
+            ).fetchone()):
+                db.execute(
+                    "DELETE FROM project.auto_dispatch WHERE job = ? AND state IN ('needs-route', 'refused', 'opt-out', 'waiting')",
+                    (job,),
+                )
             if db.execute("SELECT 1 FROM project.sqlite_master WHERE type='table' AND name='verification'").fetchone():
                 verified = db.execute("SELECT report FROM project.verification WHERE job = ?", (job,)).fetchone()
                 if verified:
@@ -718,7 +725,7 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             processes.detach(script("agentrun.supervisor", "supervise", repo, attempt),
                              cwd=repo, output=log_dir / "supervisor.log", env=module_env())
         except (OSError, ValueError):
-            finish(db, attempt, "launch_failed")
+            finish(db, attempt, "launch_failed", retry_auto_dispatch=False)
             raise
         result = summary(item(db, attempt))
         if confirmation is not None:
@@ -803,6 +810,10 @@ def cancel(repo, job):
         queued = queued_job(db, job)
         if queued is not None:
             db.execute("DELETE FROM project.dispatch_queue WHERE job = ?", (job,))
+            if db.execute(
+                "SELECT 1 FROM project.sqlite_master WHERE type='table' AND name='auto_dispatch'"
+            ).fetchone():
+                db.execute("DELETE FROM project.auto_dispatch WHERE job = ? AND state = 'waiting'", (job,))
         else:
             row = latest(db, repo, job)
             if row is None:

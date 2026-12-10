@@ -205,7 +205,7 @@ def state(repo, config):
                                    "state": "scheduled dispatch failed", "attempt_state": None})
             if auto := job.get("auto_dispatch"):
                 jobs[-1]["auto_dispatch"] = {key: auto[key] for key in ("state", "reason")}
-                if auto["state"] in ("needs-route", "refused", "opt-out"):
+                if auto["state"] in ("needs-route", "refused", "opt-out") and job["state"] in ("planned", "briefed", "claimed"):
                     issues.append({"id": f"issue-{key}-auto-dispatch", "job": key,
                                    "state": f"auto-dispatch {auto['state']}: {auto['reason']}",
                                    "attempt_state": None})
@@ -790,7 +790,7 @@ def job_group(job):
     queue = job.get("dispatch_queue", {})
     if status in ("failed", "blocked") or job.get("verification_failed") or queue.get("state") == "failed":
         return "needs"
-    if job.get("auto_dispatch", {}).get("state") in ("needs-route", "refused") and status != "running":
+    if job.get("auto_dispatch", {}).get("state") in ("needs-route", "refused") and status in ("planned", "briefed", "claimed"):
         return "needs"
     if job.get("attempt_state") in attempts.ACTIVE:
         return "working"

@@ -46,6 +46,21 @@ def wait_for_dispatch(repo, job, queue_id, *, clock=time.time, sleep=time.sleep)
                 if "start_at" not in result:
                     route = attempts.item(db, result["id"])["route"]
                     attempts.record_dispatch(repo, result, json.loads(route))
+                    from . import lifecycle
+                    lifecycle.update_waiting_auto_dispatch(
+                        repo, job, "dispatched", "Dispatched after quota reset", attempt=result["id"],
+                    )
+                elif result["state"] == "failed":
+                    from . import lifecycle
+                    lifecycle.update_waiting_auto_dispatch(
+                        repo, job, "refused", result["error"] or "Scheduled dispatch failed",
+                    )
+                else:
+                    from . import lifecycle
+                    lifecycle.update_waiting_auto_dispatch(
+                        repo, job, "waiting", f"Waiting for quota reset ({result['start_at']})",
+                        wait_kind="quota", start_at=result["start_at"],
+                    )
             finally:
                 refresh_workspace(repo)
             if "start_at" not in result or result["state"] == "failed":

@@ -8,7 +8,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agentrun import attempts, claim, cli, lifecycle, policy, project, quota, workspace
+from agentrun import attempts, claim, cli, lifecycle, policy, project, quota, supervisor, workspace
 
 
 class AutoDispatchTests(unittest.TestCase):
@@ -359,6 +359,70 @@ class AutoDispatchTests(unittest.TestCase):
         with closing(attempts.connect()) as db:
             rows = db.execute("SELECT id FROM attempts WHERE repo = ? AND job = 'B'", (str(self.repo),)).fetchall()
         self.assertEqual(len(rows), 1)
+
+    def test_cancelled_quota_wait_is_not_retried_on_attempt_finish(self):
+        self.reading(("primary", 90, self.now + 3600), provider="codex")
+        self.reading(("gemini-5h", 90, self.now + 3600), provider="agy")
+        self.prepare_report_for_accept("A")
+        self.add_job("B", dependencies=("A",), provider="codex")
+        self.cli("accept", "A")
+
+        status = json.loads(self.cli("status", "--json"))
+        jobs = {job["id"]: job for job in status["jobs"]}
+        self.assertEqual(jobs["B"]["auto_dispatch"]["state"], "waiting")
+        self.assertEqual(jobs["B"]["auto_dispatch"]["wait_kind"], "quota")
+
+        # Cancel the queued dispatch
+        with patch.object(attempts.os, "killpg"):
+            attempts.cancel(self.repo, "B")
+
+        # Now quota is available and another attempt finishes: B must NOT be re-dispatched
+        self.reading(("primary", 10, self.now + 3600), provider="codex")
+        self.add_job("OTHER", provider="codex")
+        with closing(project.open_state(self.repo)) as db:
+            project.brief(db, "OTHER")
+            self._fake_claim(db, self.repo, "OTHER")
+        other = attempts.dispatch(self.repo, "OTHER", None)
+        with closing(attempts.connect()) as db:
+            attempts.finish(db, other["id"], "exited", 0)
+
+        status = json.loads(self.cli("status", "--json"))
+        jobs = {job["id"]: job for job in status["jobs"]}
+        self.assertEqual(jobs["B"]["state"], "claimed")
+        self.assertNotIn("auto_dispatch", jobs["B"])
+
+    def test_waiter_updates_auto_dispatch_state_after_quota_reset(self):
+        self.reading(("primary", 90, self.now + 3600), provider="codex")
+        self.reading(("gemini-5h", 90, self.now + 3600), provider="agy")
+        self.prepare_report_for_accept("A")
+        self.add_job("B", dependencies=("A",), provider="codex")
+        self.cli("accept", "A")
+
+        with closing(project.open_state(self.repo)) as db:
+            queue_id = db.execute("SELECT id FROM dispatch_queue WHERE job = 'B'").fetchone()["id"]
+
+        # Advance time past reset and make quota available
+        self.now += 4000
+        self.reading(("primary", 10, self.now + 3600), provider="codex")
+        self.reading(("gemini-5h", 10, self.now + 3600), provider="agy")
+        with patch.object(supervisor, "refresh_workspace"):
+            self.assertEqual(supervisor.wait_for_dispatch(self.repo, "B", queue_id, clock=lambda: self.now), 0)
+
+        status = json.loads(self.cli("status", "--json"))
+        jobs = {job["id"]: job for job in status["jobs"]}
+        self.assertEqual(jobs["B"]["state"], "running")
+        self.assertEqual(jobs["B"]["auto_dispatch"]["state"], "dispatched")
+
+    def test_launch_failure_during_auto_dispatch_does_not_deadlock(self):
+        self.prepare_report_for_accept("A")
+        self.add_job("B", dependencies=("A",), provider="codex")
+        self.detach.side_effect = OSError("spawn failed")
+        self.cli("accept", "A")
+
+        status = json.loads(self.cli("status", "--json"))
+        jobs = {job["id"]: job for job in status["jobs"]}
+        self.assertEqual(jobs["B"]["auto_dispatch"]["state"], "refused")
+        self.assertIn("spawn failed", jobs["B"]["auto_dispatch"]["reason"])
 
 
 if __name__ == "__main__":
