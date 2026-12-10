@@ -69,6 +69,11 @@ Artifact hand-off in step 6.
    replied non-success despite valid committed work, which still enforces all Git, scope, and test
    checks), then `agentrun ready JOB` after a passing report if the result is a code change. For a
    verified report with a job-local artifact, use `agentrun accept JOB`.
+
+   An Antigravity code attempt that exits without a reply is resumed once automatically, without
+   using an attempt or escalation. If status shows `agy exited without reply`, inspect the
+   worktree. If the work is committed, collect and run `agentrun verify JOB
+   --override-worker-status "reason"`. Otherwise follow up, retry, or escalate.
 5. With the default `merge.mode: "manual"`, ask the human to merge the ready PR and call
    `agentrun merged JOB` afterward. With `merge.mode: "auto"`, readiness queues eligible
    code jobs for serial rebase, full verification, merge, and cleanup. Managers still never

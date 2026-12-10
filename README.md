@@ -277,6 +277,20 @@ Optional per-worker `commit_trailer` and `pr_footer` settings provide attributio
 empty Claude `commit_trailer` suppresses its default commit trailer when a profile requires an
 exact Git command.
 
+Antigravity workers can move a long command into the background, end their turn, and exit
+without a reply. Antigravity code briefs therefore tell the worker to run commands in the
+foreground, commit, and reply. If a code attempt's JSON stream has no structured reply, or ends
+with an unfinished command, the runner resumes the same conversation (`--conversation`) once.
+The resume belongs to the same attempt: it keeps the original deadline and consumes neither
+`attempt_limit` nor `escalation_limit`. Provider errors are not resumed. If there is still no
+reply, status, inspect, and the workspace show `agy exited without reply`, with
+`; backgrounded command` appended when the stream shows one. To check work the worker did commit,
+collect the attempt and run `agentrun verify JOB --override-worker-status "reason"`. This is
+refused without committed changes, and all Git, scope, and test checks still apply. The runner
+sets no option that disables background commands, because none has been confirmed for the
+Antigravity CLI. Background detection relies on step states and wording in the stream, which
+Antigravity does not document.
+
 Antigravity code jobs run with `--dangerously-skip-permissions` and `--sandbox`. This lets the
 headless worker edit, run its own checks, and use Git without waiting for interactive approval.
 The flag approves every tool permission, so `workers.agy.allowed_tools` does not restrict code

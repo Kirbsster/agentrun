@@ -1,0 +1,4 @@
+{"event": "init", "init": {"conversation_id": "agy-background-fixture", "model": "gemini-4-neon-medium"}}
+{"event": "step_update", "step_update": {"step_index": 1, "state": "ACTIVE", "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "python3 -m unittest discover -s tests -v"}}}}
+{"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "tool_name": "run_command", "tool_info": {"parameters": {"CommandLine": "python3 -m unittest discover -s tests -v"}, "output": "The command is running in the background. Background command ID: task-1"}}}
+{"event": "result", "result": {"conversation_id": "agy-background-fixture", "status": "SUCCESS", "response": "The tests are running. I will report when they finish.", "usage": {"input_tokens": 10, "output_tokens": 5}}}

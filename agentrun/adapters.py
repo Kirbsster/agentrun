@@ -273,10 +273,46 @@ def test_counts(content):
     return counts
 
 
+AGY_NO_REPLY = "agy exited without reply"
+# agy's stream format for background commands is not documented, so match both
+# step states and the wording of tool output or the final response.
+AGY_UNFINISHED_STATES = {"ACTIVE", "RUNNING", "PENDING", "IN_PROGRESS", "BACKGROUND"}
+AGY_BACKGROUND = re.compile(
+    r"(?:running|runs|moved|sent|started|continu\w+) (?:it )?(?:in|to|into) (?:the )?background"
+    r"|background (?:command|task|process)", re.I)
+
+
+def has_reply(content):
+    try:
+        reply_fields(content)
+    except ValueError:
+        return False
+    return True
+
+
+def agy_track_command(step, commands):
+    """Record the latest state of each run_command step; return True if it reports backgrounding."""
+    if step.get("tool_name") != "run_command":
+        return False
+    tool = step.get("tool_info")
+    tool = tool if isinstance(tool, dict) else {}
+    parameters = tool.get("parameters")
+    key = next((step[name] for name in ("step_index", "step_id", "id") if name in step), None)
+    if key is None and isinstance(parameters, dict):
+        key = parameters.get("CommandLine")
+    state = str(step.get("state", "")).upper()
+    if key is not None:
+        commands[str(key)] = state
+    output = json.dumps({name: value for name, value in tool.items() if name != "parameters"})
+    return state == "BACKGROUND" or AGY_BACKGROUND.search(output) is not None
+
+
 def collect(provider, directory):
     result = {"session_id": None, "model": None, "usage": None, "provider_error": None}
     content = None
     agy_denied_commands = {}
+    agy_commands = {}
+    agy_backgrounded = agy_errored = False
     directory = Path(directory)
     output = directory / "stdout.jsonl"
     if output.is_file():
@@ -303,11 +339,15 @@ def collect(provider, directory):
                         command_line = agy_denied_command(data)
                         if command_line is not None:
                             agy_denied_commands.setdefault(command_line, None)
+                        agy_backgrounded |= agy_track_command(data, agy_commands)
                         continue
                     result["session_id"] = data.get("conversation_id") or result["session_id"]
                     result["model"] = data.get("model") or result["model"]
                     if name == "result":
-                        content = data.get("response")
+                        # A resumed conversation appends a second result; never lose an earlier valid reply.
+                        if has_reply(data.get("response")) or not has_reply(content):
+                            content = data.get("response")
+                        agy_errored = data.get("status") != "SUCCESS"
                         result["usage"] = tokens(data.get("usage"))
                         denials = data.get("denied_actions")
                         if isinstance(denials, list):
@@ -360,6 +400,14 @@ def collect(provider, directory):
         failure = result["provider_error"]
         if failure == "provider_error" or (failure is None and incomplete):
             result["provider_error"] = "permission_or_auth"
+    if provider == "agy" and not agy_errored:
+        unfinished = any(state in AGY_UNFINISHED_STATES for state in agy_commands.values())
+        if result["reply"] is None:
+            backgrounded = (agy_backgrounded or unfinished
+                            or isinstance(content, str) and AGY_BACKGROUND.search(content) is not None)
+            result["failure_reason"] = AGY_NO_REPLY + ("; backgrounded command" if backgrounded else "")
+        if result["reply"] is None or unfinished:
+            result["agy_incomplete"] = True
     for key in ("session_id", "model"):
         if not session_identifier(result[key]):
             result[key] = None

@@ -366,6 +366,8 @@ def run(args):
                 description += f" · {result['error']}"
         if args.command == "collect" and result.get("provider_error"):
             description += f" · {result['provider_error']}"
+        if args.command == "collect" and result.get("failure_reason"):
+            description += f" · {result['failure_reason']}"
         return result, description
     with closing(project.open_state(args.repo)) as db:
         repo = args.repo.resolve()
@@ -437,7 +439,7 @@ def run(args):
             location = result["pr"]["url"] if result["pr"] else result["worktree"]
             return result, f"{args.job} · claimed · {location}"
         if args.command == "verify":
-            result = verify.verify(db, repo, args.job, override_worker_status=args.override_worker_status)
+            result = lifecycle.verify_job(db, repo, args.job, override_worker_status=args.override_worker_status)
             return result, f"{args.job} · verification {result['status']}"
         if args.command == "trial-merge":
             result = verify.trial_merge(db, repo, args.left, args.right, args.profile)
@@ -456,6 +458,7 @@ def run(args):
             result = project.status(db)
             attempts.show_schedules(db, result["jobs"])
             lifecycle.show_auto_dispatch(db, result["jobs"])
+        attempts.show_failures(repo, result["jobs"])
         if args.command == "inspect":
             entry = workspace.inspect(db, repo, args.job, result["jobs"])
             return entry, json.dumps(entry, indent=2)
@@ -472,6 +475,8 @@ def run(args):
                     line += f" · scheduled dispatch failed · {entry['error']}"
             if auto := job.get("auto_dispatch"):
                 line += f" · auto-dispatch {auto['state']} · {auto['reason']}"
+            if reason := job.get("failure_reason"):
+                line += f" · {reason}"
             jobs.append(line)
         return result, "\n".join([result["project"], *jobs])
 

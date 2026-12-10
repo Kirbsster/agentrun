@@ -24,6 +24,17 @@ START_STATES = {"dispatch": ("claimed",), "followup": ("returned", "failed", "ve
                 "escalate": ("returned", "failed", "verified"),
                 "handoff": ("claimed", "returned", "failed", "verified")}
 MAX_SCHEDULE_DELAY = 31 * 86400
+AGY_FOREGROUND = (
+    "\nRun every command, including the full test suite, in the foreground and wait for it to finish. "
+    "Never run a command in the background, and never end your turn while a command or background task "
+    "is still running. Always commit completed in-scope work and then send the structured four-line reply.\n"
+)
+AGY_RESUME_MESSAGE = (
+    "Your previous turn ended without completing the job's reply contract, possibly while a command was "
+    "still running in the background. Wait for that command to finish (if it was lost, run it again in the "
+    "foreground), commit completed in-scope work, and then reply with the four field lines: "
+    "COMMITS|PR, STATUS, TESTS, UNSURE."
+)
 
 
 class QuotaRefusal(ValueError):
@@ -287,13 +298,13 @@ def same_request(row, mode, note, handoff):
     return settings.get("mode", "dispatch") == mode and settings.get("note") == note and settings.get("handoff") == handoff
 
 
-def checked_worktree(repo, details):
+def checked_worktree(repo, details, *, clean=True):
     path = Path(details["worktree"])
     relative = f"branch refs/heads/{details['branch']}" if details["branch"] else "detached"
     if path.is_symlink() or relative not in claim.worktrees(repo).get(path, set()):
         raise ValueError("Worker worktree no longer matches its claim")
     head = claim.git(path, "rev-parse", "HEAD")
-    if claim.git(path, "status", "--porcelain", "--untracked-files=all"):
+    if clean and claim.git(path, "status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Worker worktree contains local changes. Preserve or commit them before continuing.")
     return path, head
 
@@ -745,6 +756,8 @@ def summary(row):
           "mode": request.get("mode", "dispatch"), "prior_attempt": request.get("prior_attempt"),
           **({"assumed_quota_resets": request["assumed_quota_resets"]} if request.get("assumed_quota_resets") else {}),
           **({"quota_refusal": request["quota_refusal"]} if request.get("quota_refusal") else {}),
+          **({"agy_resumed": True} if request.get("agy_resume") else {}),
+          **({"failure_reason": request["failure_reason"]} if request.get("failure_reason") else {}),
           "needs_external_confirmation": row["state"] == "external" and
           (bool(row["cancel_requested"]) or row["deadline"] <= time.time())}
 
@@ -867,6 +880,9 @@ def collect(repo, job, *, reparse=False):
             raise ValueError("Reparsing requires a previously collected reply parsing error")
     directory = private_directory(repo, row["id"])
     result = adapters.collect(row["provider"], directory)
+    result.pop("agy_incomplete", None)
+    if row["state"] != "exited":
+        result.pop("failure_reason", None)
     if row["exit_code"] and not result["provider_error"]:
         result["provider_error"] = adapters.classify("\n".join(log_tail(repo, job, 10, "stderr.log")))
     route = json.loads(row["route"])
@@ -969,6 +985,8 @@ def payload(repo, db, row):
         if not isinstance(trailer, str) or len(trailer) > 240 or not trailer.isprintable():
             raise ValueError("commit_trailer must be a single printable line")
         brief += f"\nApply this configured attribution to your commits: {trailer}\n"
+    if spec["type"] == "code" and json.loads(row["route"])["provider"] == "agy":
+        brief += AGY_FOREGROUND
     for dependency in spec["depends_on"]:
         parent = db.execute("SELECT state FROM project.jobs WHERE id = ?", (dependency,)).fetchone()
         if parent["state"] != "accepted":
@@ -997,6 +1015,78 @@ def payload(repo, db, row):
     with (directory / "brief.md").open("x", encoding="utf-8") as file:
         file.write(brief)
     return cwd, args
+
+
+def reserve_agy_resume(repo, db, attempt):
+    """Return an incomplete agy code attempt to 'starting' for its single same-conversation resume.
+
+    The attempt row is reused, so no attempt or escalation limit is consumed.
+    """
+    row = item(db, attempt)
+    if (row["provider"] != "agy" or row["state"] not in ACTIVE or row["worker_pid"] is None
+            or row["cancel_requested"] or time.time() >= row["deadline"]):
+        return False
+    profile = json.loads(row["profile"])
+    if profile.get("agy_resume"):
+        return False
+    with closing(project.open_state(repo)) as project_db:
+        if json.loads(project.get_job(project_db, row["job"])["spec"])["type"] != "code":
+            return False
+    directory = private_directory(repo, attempt)
+    collected = adapters.collect("agy", directory)
+    if not collected.get("agy_incomplete") or not collected["session_id"]:
+        return False
+    # Keep the resumed stream's first event on its own line.
+    with (directory / "stdout.jsonl").open("ab") as stream:
+        stream.write(b"\n")
+    profile["agy_resume"] = collected["session_id"]
+    with db:
+        cursor = db.execute(
+            "UPDATE attempts SET profile = ?, state = 'starting', worker_pid = NULL, worker_identity = NULL "
+            "WHERE id = ? AND state = 'running' AND cancel_requested = 0",
+            (project.json_text(profile), attempt),
+        )
+    return bool(cursor.rowcount)
+
+
+def resume_payload(repo, db, row):
+    """The worker command for an agy resume. Uncommitted work from the first turn is expected."""
+    claimed = db.execute("SELECT details FROM project.job_claims WHERE job_id = ?", (row["job"],)).fetchone()
+    worktree, _ = checked_worktree(repo, json.loads(claimed["details"]), clean=False)
+    profile = json.loads(row["profile"])
+    directory = private_directory(repo, row["id"])
+    message = AGY_RESUME_MESSAGE + AGY_FOREGROUND
+    args = adapters.command(json.loads(row["route"]), worktree, directory, message, "code", profile,
+                            session=profile["agy_resume"])
+    with (directory / "resume.md").open("x", encoding="utf-8") as file:
+        file.write(message)
+    return worktree, args
+
+
+def record_agy_failure(repo, db, attempt):
+    """Save why a finished agy worker left no reply, so it shows before collection."""
+    row = item(db, attempt)
+    if row["provider"] != "agy":
+        return
+    reason = adapters.collect("agy", private_directory(repo, attempt)).get("failure_reason")
+    if reason:
+        profile = json.loads(row["profile"]) | {"failure_reason": reason}
+        with db:
+            db.execute("UPDATE attempts SET profile = ? WHERE id = ?", (project.json_text(profile), attempt))
+
+
+def show_failures(repo, jobs):
+    repo = Path(repo).resolve()
+    with closing(connect()) as db:
+        for job in jobs:
+            if job["state"] not in ("running", "returned", "failed"):
+                continue
+            row = latest(db, repo, job["id"])
+            if row is None:
+                continue
+            record = json.loads(row["result"] or row["profile"])
+            if record.get("failure_reason"):
+                job["failure_reason"] = record["failure_reason"]
 
 
 def prepare_handoff(repo, db, row):
