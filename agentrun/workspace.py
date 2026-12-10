@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import adapters, attempts, feedback, lifecycle, policy, project, provider_quota, quota, records
+from . import adapters, attempts, feedback, lifecycle, policy, project, provider_quota, quota, records, routing
 
 
 GITHUB_PR = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+")
@@ -1262,10 +1262,13 @@ def render_job(page):
     )
     route_panel = (
         f'<section class="panel"><h2>Route</h2>'
+        + _facts([("Placeholder route", _value(routing.describe(job["placeholder_route"]))),
+                  ("Confirmed route", _value(routing.describe(job["confirmed_route"]))),
+                  ("Confirmation reason", _value(job["confirmation_reason"]))])
         + (_facts([("Provider", _value(route.get("provider"))), ("Model", _value(route.get("model"))),
                    ("Effort", _value(route.get("effort"))), ("Reason", _value(route.get("reason")))]
                   + [(name.replace("_", " ").capitalize(), _value(value)) for name, value in route.items()
-                     if name not in ("provider", "model", "effort", "reason")])
+                     if name not in ("provider", "model", "effort", "reason", "confirmation")])
            if job["route"] else "<p>No route selected</p>")
         + f'<h3>Route history</h3>{"<ol>" + history_items + "</ol>" if history_items else "<p>None</p>"}'
         + '</section>'

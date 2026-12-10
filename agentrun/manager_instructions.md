@@ -32,17 +32,24 @@ Artifact hand-off in step 6.
 1. Create jobs with explicit scope, ownership, leave-alone paths, dependencies, docs, and
    acceptance checks. Split unsettled design questions into report jobs. Update callers within
    approved scope, and amend or resequence jobs whose callers overlap.
-2. Choose the provider, exact model, and effort. Consider a cheaper capable option and record the
-   reasoning with `agentrun route`. Refresh or inspect `agentrun quota`, including the Claude
-   manager reserve, before delegation. Use `agentrun brief JOB --show` to review the brief.
+2. Choose a planning placeholder with `agentrun route` and record the reason. A human can fix
+   the provider, model, and effort with `agentrun route JOB ... --pin` or `"route_pinned": true`
+   in the job spec. Use `agentrun brief JOB --show` to review the brief.
 3. Call `agentrun claim JOB`, then explicitly call `agentrun dispatch JOB`. Use
    `agentrun wait --any` or `agentrun wait JOB` to wait without conversational polling. Use
    `agentrun workers`, `agentrun inspect JOB`, or bounded `agentrun logs JOB` for diagnosis.
    `agentrun recover` reconciles interrupted processes. `agentrun cancel JOB` targets an owned
    attempt. A human decides permission changes. Code workers commit locally.
 
-   Prefer `agentrun dispatch JOB --when-quota-allows` over `--override-quota` when quota is
-   the only blocker. This starts immediately if admitted or queues until the first blocking
+   Dispatch confirms the route using live quota and the Claude manager reserve, concurrency,
+   worker capabilities, earlier attempts, and reviewed evidence for the job's complexity.
+   It can move an unpinned job to an equivalent or proven cheaper tier on another configured
+   ladder and regenerates the brief when the route changes. An existing claim without a
+   placeholder starts at a suitable ladder's first tier. Inspect, status, and the workspace
+   job page show the placeholder, confirmed route, and reason.
+
+   Use `agentrun dispatch JOB --when-quota-allows` when quota is the only blocker. This
+   starts immediately if admitted or queues until the first blocking
    reset plus the configured margin. Use `--not-before 90m` or an ISO-8601 date and time to set
    a fixed start. Combine both flags to allow quota rescheduling after that time. At each
    scheduled start the waiter checks admission without override. It refreshes Codex and

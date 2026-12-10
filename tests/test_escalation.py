@@ -412,12 +412,14 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         self.assertEqual(entry["selection"]["model"], "gemini-4-neon-high")
         self.assertEqual(entry["selection"]["reason"], jump_reason)
         self.assertEqual(entry["selection"]["previous_route"]["model"], "gemini-4-neon-low")
-        self.assertEqual(len(entry["history"]), 2)
+        self.assertEqual(len(entry["history"]), 3)
         self.assertEqual(entry["history"][0]["source"], "manager_selection")
         self.assertEqual(entry["history"][0]["model"], "gemini-4-neon-low")
-        self.assertEqual(entry["history"][1]["source"], "escalation")
-        self.assertEqual(entry["history"][1]["model"], "gemini-4-neon-high")
-        self.assertEqual(entry["history"][1]["reason"], jump_reason)
+        self.assertEqual(entry["history"][1]["source"], "runtime_confirmation")
+        self.assertEqual(entry["history"][1]["model"], "gemini-4-neon-low")
+        self.assertEqual(entry["history"][2]["source"], "escalation")
+        self.assertEqual(entry["history"][2]["model"], "gemini-4-neon-high")
+        self.assertEqual(entry["history"][2]["reason"], jump_reason)
 
     def test_route_preview_shows_ladder_starting_and_next_escalation_tier(self):
         self.configure(

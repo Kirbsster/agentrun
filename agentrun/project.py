@@ -155,6 +155,8 @@ def validate_job(spec):
         raise ValueError("type must be code, design, investigation or review")
 
     normalized = dict(spec)
+    if "route_pinned" in spec and type(spec["route_pinned"]) is not bool:
+        raise ValueError("route_pinned must be a boolean")
     if "orchestration_strategies" in spec:
         strategies = spec["orchestration_strategies"]
         if (spec["type"] != "design" or not isinstance(strategies, list) or len(strategies) < 2
@@ -309,7 +311,7 @@ def route_history(db, job_id):
     return [json.loads(row["route"])] if row and row["route"] else []
 
 
-def route(db, job_id, provider, model, effort, reason):
+def route(db, job_id, provider, model, effort, reason, *, pin=False):
     if provider not in PROVIDERS or not MODEL_ID.fullmatch(model) or not JOB_ID.fullmatch(effort):
         raise ValueError("Provider, model and effort must be nonempty identifiers")
     if not reason.strip():
@@ -322,6 +324,8 @@ def route(db, job_id, provider, model, effort, reason):
         row = get_job(db, job_id)
         if row["state"] not in ("planned", "briefed"):
             raise ValueError("Job route is locked after claim")
+        if pin or json.loads(row["spec"]).get("route_pinned"):
+            selection["pinned"] = True
         if row["route"] != json_text(selection):
             previous = json.loads(row["route"]) if row["route"] else None
             record_route(db, job_id, selection, previous=previous)
@@ -408,6 +412,19 @@ def save_brief_version(db, job_id, spec, selection, *, schema=""):
     return {"version": version, "sha256": digest, "content": content}
 
 
+def validate_brief_design(db, spec, *, schema=""):
+    if not spec.get("design_pass"):
+        return
+    prefix = _schema_prefix(schema)
+    dependencies = [db.execute(f"SELECT spec, state FROM {prefix}jobs WHERE id = ?", (key,)).fetchone()
+                    for key in spec["depends_on"]]
+    designs = [item for item in dependencies if json.loads(item["spec"])["type"] == "design"]
+    if not designs or any(item["state"] != "accepted" for item in designs):
+        raise ValueError("Accept the build's design job dependencies before briefing it")
+    if not spec.get("design_answers"):
+        raise ValueError("Record the human's design answers in design_answers before briefing the build")
+
+
 def brief(db, job_id, *, show=False):
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -416,13 +433,7 @@ def brief(db, job_id, *, show=False):
             raise ValueError("Job must have an explicit route and be planned or briefed")
         spec = json.loads(row["spec"])
         selection = json.loads(row["route"])
-        if spec.get("design_pass"):
-            dependencies = [get_job(db, key) for key in spec["depends_on"]]
-            designs = [item for item in dependencies if json.loads(item["spec"])["type"] == "design"]
-            if not designs or any(item["state"] != "accepted" for item in designs):
-                raise ValueError("Accept the build's design job dependencies before briefing it")
-            if not spec.get("design_answers"):
-                raise ValueError("Record the human's design answers in design_answers before briefing the build")
+        validate_brief_design(db, spec)
         saved = save_brief_version(db, job_id, spec, selection)
         db.execute("UPDATE jobs SET state = 'briefed' WHERE id = ?", (job_id,))
     result = {"id": job_id, "state": "briefed", "version": saved["version"], "sha256": saved["sha256"]}
@@ -444,10 +455,15 @@ def status(db):
         for row in db.execute("SELECT job, details FROM completions")
     }
     for row in db.execute("SELECT * FROM jobs ORDER BY id"):
+        selection = json.loads(row["route"]) if row["route"] else None
+        confirmation = selection.get("confirmation", {}) if selection else {}
         jobs.append({
             "id": row["id"], "state": row["state"],
             "spec": json.loads(row["spec"]),
-            "route": json.loads(row["route"]) if row["route"] else None,
+            "route": selection,
+            "placeholder_route": confirmation.get("placeholder_route", selection),
+            "confirmed_route": confirmation.get("confirmed_route"),
+            "confirmation_reason": confirmation.get("reason"),
             "claim": claims.get(row["id"]),
             "completion": completions.get(row["id"]),
         })

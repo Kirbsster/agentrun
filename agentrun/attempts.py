@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -190,18 +191,26 @@ def stream_refusal(event, shared, reserved, account):
 
 
 def admit(db, repo, provider, account, project_config, shared, readings, override, *, windows=(), now=None,
-          provisional=None):
+          provisional=None, inputs=None):
     active = db.execute(
         f"SELECT repo, provider, account, reserve FROM attempts WHERE state IN {ACTIVE_SQL} "
         "UNION ALL SELECT repo, provider, account, reserve FROM interview_slots WHERE expires > ?",
         (time.time() if now is None else now,),
     ).fetchall()
     matching = [row for row in active if row["provider"] == provider and row["account"] == account]
-    if len(active) >= policy.count(shared, "global_concurrency"):
+    project_active = sum(row["repo"] == str(repo) for row in active)
+    limits = {"global": policy.count(shared, "global_concurrency"),
+              "account": policy.count(shared, "account_concurrency"),
+              "project": policy.count(project_config, "project_concurrency")}
+    if inputs is not None:
+        inputs["concurrency"] = {"global": len(active), "account": len(matching), "project": project_active,
+                                 "limits": limits}
+        inputs["active_reservation_percentage"] = sum(row["reserve"] for row in matching)
+    if len(active) >= limits["global"]:
         raise ValueError("Global worker concurrency reached")
-    if len(matching) >= policy.count(shared, "account_concurrency"):
+    if len(matching) >= limits["account"]:
         raise ValueError("Account worker concurrency reached")
-    if sum(row["repo"] == str(repo) for row in active) >= policy.count(project_config, "project_concurrency"):
+    if project_active >= limits["project"]:
         raise ValueError("Project worker concurrency reached")
 
     used, complete = readings
@@ -369,6 +378,91 @@ def fail_queue(db, job, error, *, assumed=None):
     return queue_summary(queued_job(db, job))
 
 
+def prepare_worker(repo, worktree, config, provider, start, waiter, handoff, details):
+    profile, account = policy.worker_config(config, provider)
+    if handoff:
+        kinds = profile.get("handoffs", [])
+        if provider != "claude" or not isinstance(kinds, list) or handoff["kind"] not in kinds:
+            raise ValueError("Configure this Claude handoff type in the human-approved worker profile")
+        if handoff["kind"] == "cloud" and not details["branch"]:
+            raise ValueError("Cloud handoffs require a code claim with a reserved branch")
+    elif start is None:
+        adapters.auth(provider, repo)
+        adapters.preflight(provider, worktree)
+    refresh_error = None
+    if start is None and provider != "claude" and (waiter is not None or profile.get("refresh_quota", True)):
+        try:
+            provider_quota.refresh(provider, account)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            refresh_error = str(error) or type(error).__name__
+    cli_version = None if handoff or start is not None else adapters.version(provider, repo)
+    return profile, account, refresh_error, cli_version
+
+
+def dispatch_windows(provider, account, shared, model, now, waiter):
+    windows = quota_windows(provider, account, shared, model, now=now)
+    assumed = []
+    if waiter is not None and provider == "claude":
+        for window in windows:
+            if window["status"] == "expired":
+                assumed.append({key: window[key] for key in ("window", "resets_at")})
+                window.update(status="observed", used_percentage=0)
+    return windows, assumed
+
+
+def routing_history(rows):
+    history = []
+    for row in rows:
+        route = json.loads(row["route"])
+        result = json.loads(row["result"]) if row["result"] else {}
+        profile = json.loads(row["profile"])
+        history.append({"id": row["id"], "route": {key: route[key] for key in ("provider", "model", "effort")},
+                        "failed": result.get("state") == "failed" or bool(row["exit_code"] and not profile.get("quota_refusal")),
+                        "quota_refused": bool(profile.get("quota_refusal"))})
+    return history
+
+
+def confirm_dispatch(db, repo, config, shared, spec, placeholder, pinned, options, network, evidence,
+                     workers, attempt_rows, now, waiter):
+    from . import routing
+
+    checks = {}
+
+    def evaluate(option):
+        route = option["route"]
+        provider = route["provider"]
+        if option["capability_error"]:
+            return ValueError(option["capability_error"]), {}
+        worker = workers[provider]
+        if isinstance(worker, Exception):
+            return worker, {}
+        _, account, refresh_error, _ = worker
+        windows, assumed = dispatch_windows(provider, account, shared, route["model"], now, waiter)
+        inputs = {"account": account, "quota_windows": windows, "assumed_quota_resets": assumed,
+                  "quota_refresh_error": refresh_error, "quota_policy": {
+                      key: shared[key] for key in ("soft_used_percentage", "hard_used_percentage",
+                                                  "reservation_percentage", "claude_manager_reserve_percentage")}}
+        checks[routing.route_key(route)] = inputs
+        used, complete = window_headroom(windows)
+        provisional = []
+        try:
+            admit(db, repo, provider, account, config, shared, (used, complete and not refresh_error),
+                  None, windows=windows, now=now, provisional=provisional, inputs=inputs)
+        except QuotaRefusal as error:
+            if refresh_error:
+                error = QuotaRefusal("Quota refresh failed. " + refresh_error, [])
+            return error, inputs
+        except ValueError as error:
+            return error, inputs
+        inputs["provisional"] = bool(provisional)
+        return None, inputs
+
+    selected, confirmation, blocked = routing.confirm(
+        placeholder, pinned, options, routing_history(attempt_rows), network=network,
+        spec=spec, evidence=evidence, evaluate=evaluate, now=now)
+    return selected, confirmation, blocked, checks
+
+
 def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, model=None, effort=None,
              when_quota_allows=False, not_before=None, waiter=None, clock=time.time):
     repo = Path(repo).resolve()
@@ -381,7 +475,11 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
         raise ValueError("Quota override reason cannot be empty")
     if mode in ("followup", "retry", "escalate") and (not isinstance(note, str) or not note.strip() or len(note) > 8000 or "\0" in note):
         raise ValueError("Provide a continuation instruction, retry reason or escalation reason of at most 8000 characters")
+    from . import routing
+
     config, shared = policy.settings(repo), policy.shared()
+    runtime_confirmation = mode == "dispatch" and start is None
+    workers = {}
     with closing(project.open_state(repo)) as project_db:
         row = project.get_job(project_db, job)
         if row["state"] == "running":
@@ -400,48 +498,51 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             raise ValueError("Job must be claimed before dispatch" if mode == "dispatch"
                              else "Collect an attempt before escalating" if mode == "escalate"
                              else "Collect an attempt before a follow-up or retry")
-        route = json.loads(row["route"])
+        route = json.loads(row["route"]) if row["route"] else None
         claim_row = project_db.execute("SELECT details FROM job_claims WHERE job_id = ?", (job,)).fetchone()
         if claim_row is None:
             raise ValueError("Job has no claim record")
         details = json.loads(claim_row["details"])
+        if runtime_confirmation:
+            spec = json.loads(row["spec"])
+            placeholder = route["confirmation"]["placeholder_route"] if route and "confirmation" in route else route
+            pinned = bool(spec.get("route_pinned") or (placeholder and placeholder.get("pinned")))
+            evidence = routing.recommend(project_db, repo, job, evidence_only=True)
+            options, network = routing.dispatch_options(config, spec, placeholder, pinned, evidence)
     if mode == "escalate":
-        from . import routing
         target = routing.ladder_step(config, route["provider"], route["model"], route["effort"],
                                      target_model=model, target_effort=effort)
         effective_model = target["model"]
-    else:
-        target = None
+    elif route is not None:
         effective_model = route["model"]
     with closing(connect()) as history:
         prior = latest(history, repo, job)
     worktree, start_head = checked_worktree(repo, details)
     if (row["state"] == "claimed" or not details["branch"]) and start_head != details["head"]:
         raise ValueError("Worker worktree has changed since its claim")
-    provider = route["provider"]
-    profile, account = policy.worker_config(config, provider)
-    if handoff:
-        kinds = profile.get("handoffs", [])
-        if provider != "claude" or not isinstance(kinds, list) or handoff["kind"] not in kinds:
-            raise ValueError("Configure this Claude handoff type in the human-approved worker profile")
-        if handoff["kind"] == "cloud" and not details["branch"]:
-            raise ValueError("Cloud handoffs require a code claim with a reserved branch")
-    elif start is None:
-        adapters.auth(provider, repo)
-        adapters.preflight(provider, worktree)
-    refresh_failed = False
-    if start is None and provider != "claude" and (waiter is not None or profile.get("refresh_quota", True)):
-        try:
-            provider_quota.refresh(provider, account)
-        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
-            if not override:
-                raise ValueError("Quota refresh failed. Inspect quota or provide --override-quota with a reason.") from error
-            refresh_failed = True
-    cli_version = None if handoff or start is not None else adapters.version(provider, repo)
+    if runtime_confirmation:
+        for option in options:
+            provider = option["route"]["provider"]
+            if option["capability_error"] or provider in workers:
+                continue
+            try:
+                workers[provider] = prepare_worker(repo, worktree, config, provider, start, waiter, handoff, details)
+                if workers[provider][3] is None and shutil.which(provider) is None:
+                    raise ValueError(f"{provider} CLI is unavailable")
+            except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                workers[provider] = error
+    elif start is None or route is not None:
+        if route is None:
+            raise ValueError("Job has no route for this attempt")
+        provider = route["provider"]
+        profile, account, refresh_error, cli_version = prepare_worker(
+            repo, worktree, config, provider, start, waiter, handoff, details)
+        if refresh_error and not override:
+            raise ValueError("Quota refresh failed. " + refresh_error)
 
     attempt = uuid.uuid4().hex
     with closing(connect(repo)) as db:
-        if mode == "escalate":
+        if mode == "escalate" or runtime_confirmation:
             project.ensure_route_history(db, schema="project")
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -457,6 +558,8 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                 if mode != "escalate" and current["state"] == "running" and same_request(previous, mode, note, handoff):
                     return summary(previous)
                 raise ValueError("Job is no longer dispatchable")
+            if current["route"] != row["route"] or current["spec"] != row["spec"]:
+                raise ValueError("The job's route or spec changed while preparing this request")
             spec = json.loads(current["spec"])
             if mode == "dispatch":
                 for dependency in spec["depends_on"]:
@@ -464,7 +567,8 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                     required = "merged" if json.loads(dep["spec"])["type"] == "code" else "accepted"
                     if dep["state"] != required:
                         raise ValueError(f"Dependency {dependency} must be {required} first")
-            attempt_rows = db.execute("SELECT profile FROM attempts WHERE repo = ? AND job = ?", (str(repo), job)).fetchall()
+            attempt_rows = db.execute("SELECT * FROM attempts WHERE repo = ? AND job = ? ORDER BY created, id",
+                                      (str(repo), job)).fetchall()
             # Attempts stopped by their first stream reading never consumed a limit.
             counted = [json.loads(entry["profile"]) for entry in attempt_rows]
             counted = [entry for entry in counted if not entry.get("quota_refusal")]
@@ -495,22 +599,37 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                 anchor = json.loads(previous["profile"]).get("report_anchor", previous["id"])
             if mode != "escalate":
                 version = db.execute("SELECT MAX(version) FROM project.briefs WHERE job_id = ?", (job,)).fetchone()[0]
-                if version is None:
+                if version is None and not (mode == "dispatch" and route is None):
                     raise ValueError("Job has no saved brief")
             if start is not None:
                 return schedule(db, repo, job, start, "not-before", when_quota_allows)
             now = clock()
-            windows = quota_windows(provider, account, shared, effective_model, now=now)
             assumed = []
-            if waiter is not None and provider == "claude":
-                for window in windows:
-                    if window["status"] == "expired":
-                        assumed.append({key: window[key] for key in ("window", "resets_at")})
-                        window.update(status="observed", used_percentage=0)
-            used, complete = window_headroom(windows)
             provisional = None if handoff else []
+            confirmation = None
             try:
-                reserved = admit(db, repo, provider, account, config, shared, (used, complete and not refresh_failed),
+                if runtime_confirmation:
+                    selected, confirmation, blocked, checks = confirm_dispatch(
+                        db, repo, config, shared, spec, placeholder, pinned, options, network, evidence,
+                        workers, attempt_rows, now, waiter)
+                    provider = selected["provider"]
+                    attempt_check = checks.get(routing.route_key(selected), {})
+                    assumed = attempt_check.get("assumed_quota_resets", [])
+                    manual_override = None
+                    if blocked is not None:
+                        # The explicit manual escape hatch applies only to quota on the original route.
+                        if not (override and placeholder and isinstance(blocked, QuotaRefusal)
+                                and routing.route_key(selected) == routing.route_key(placeholder)):
+                            raise blocked
+                        manual_override = override
+                        confirmation["reason"] = "Placeholder retained by explicit manual quota override"
+                    override = manual_override
+                    profile, account, refresh_error, cli_version = workers[provider]
+                    windows = attempt_check["quota_windows"]
+                else:
+                    windows, assumed = dispatch_windows(provider, account, shared, effective_model, now, waiter)
+                used, complete = window_headroom(windows)
+                reserved = admit(db, repo, provider, account, config, shared, (used, complete and not refresh_error),
                                  override, windows=windows, now=now, provisional=provisional)
             except QuotaRefusal as error:
                 if when_quota_allows:
@@ -521,7 +640,15 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                 if waiter is None:
                     raise
                 return fail_queue(db, job, str(error), assumed=assumed)
-            if mode == "escalate":
+            if confirmation is not None:
+                new_route = selected | {"reason": confirmation["reason"], "source": "runtime_confirmation",
+                                        "confirmation": confirmation}
+                project.record_route(db, job, new_route, previous=route, schema="project")
+                if version is None or route is None or routing.route_key(selected) != routing.route_key(route):
+                    project.validate_brief_design(db, spec, schema="project")
+                    version = project.save_brief_version(db, job, spec, new_route, schema="project")["version"]
+                route_snapshot = new_route | {"cli_version": cli_version}
+            elif mode == "escalate":
                 current_route = json.loads(current["route"])
                 target = routing.ladder_step(config, current_route["provider"], current_route["model"],
                                              current_route["effort"], target_model=model, target_effort=effort)
@@ -540,6 +667,8 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
                     "source": "escalation",
                     "previous_route": previous_route,
                 }
+                if "confirmation" in current_route:
+                    new_route["confirmation"] = current_route["confirmation"]
                 project.record_route(db, job, new_route, previous=current_route, schema="project")
                 version = project.save_brief_version(db, job, spec, new_route, schema="project")["version"]
                 route_snapshot = new_route | {"cli_version": cli_version}
@@ -579,7 +708,10 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
         except (OSError, ValueError):
             finish(db, attempt, "launch_failed")
             raise
-        return summary(item(db, attempt))
+        result = summary(item(db, attempt))
+        if confirmation is not None:
+            record_dispatch(repo, result, route_snapshot, override)
+        return result
 
 
 def summary(row):
@@ -603,6 +735,7 @@ def record_dispatch(repo, result, route, override=None):
                  provider=route.get("provider"), model=route.get("model"), effort=route.get("effort"),
                  status=result["state"], cli_version=result["cli_version"], attempt_mode=result["mode"],
                  prior_attempt=result["prior_attempt"], quota_override_reason=override, routing_reason=route.get("reason"),
+                 **(route.get("confirmation") if result["mode"] == "dispatch" and "confirmation" in route else {}),
                  **({"assumed_quota_resets": result["assumed_quota_resets"]} if result.get("assumed_quota_resets") else {}))
 
 

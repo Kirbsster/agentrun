@@ -55,6 +55,7 @@ def parse_args(argv):
     route.add_argument("--model")
     route.add_argument("--effort")
     route.add_argument("--reason")
+    route.add_argument("--pin", action="store_true", help="Keep this route fixed at dispatch")
     route_report = project_command("routing").add_subparsers(dest="action", required=True)
     add_command(route_report, "report")
     project_command("retro").add_argument("--proposal", type=Path)
@@ -421,12 +422,12 @@ def run(args):
             return result, f"{result['id']} · {result['state']}"
         if args.command == "route":
             selection = (args.provider, args.model, args.effort, args.reason)
-            if not any(value is not None for value in selection):
+            if not args.pin and not any(value is not None for value in selection):
                 result = routing.recommend(db, repo, args.job)
                 return result, json.dumps(result, indent=2)
             if not all(value is not None for value in selection):
                 raise ValueError("Explicit routing requires --provider, --model, --effort and --reason")
-            result = project.route(db, args.job, args.provider, args.model, args.effort, args.reason)
+            result = project.route(db, args.job, args.provider, args.model, args.effort, args.reason, pin=args.pin)
             return result, f"{args.job} · {args.provider} / {args.model} / {args.effort}"
         if args.command == "brief":
             result = project.brief(db, args.job, show=args.show)
@@ -460,6 +461,10 @@ def run(args):
         jobs = []
         for job in result["jobs"]:
             line = f"{job['id']} · {job['state']} · {job['spec']['title']}"
+            if job["placeholder_route"] or job["confirmed_route"]:
+                line += f" · Placeholder {routing.describe(job['placeholder_route'])}"
+            if job["confirmed_route"]:
+                line += f" · Confirmed {routing.describe(job['confirmed_route'])} · {job['confirmation_reason']}"
             if entry := job.get("dispatch_queue"):
                 line += f" · {attempts.queue_description(entry)}"
                 if entry["error"]:

@@ -3,13 +3,14 @@ import json
 import os
 import signal
 import tempfile
+import time
 import unittest
 from contextlib import closing, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agentrun import attempts, cli, project, quota, supervisor, workspace
+from agentrun import attempts, cli, project, quota, routing, supervisor, workspace
 
 
 class DispatchQueueTests(unittest.TestCase):
@@ -39,15 +40,21 @@ class DispatchQueueTests(unittest.TestCase):
         config["workers"]["codex"].update(codex_settings)
         (self.repo / ".agentrun/config.json").write_text(json.dumps(config))
 
-    def claim_job(self, job="A", provider="codex", *, dependencies=(), kind="investigation"):
+    def claim_job(self, job="A", provider="codex", *, dependencies=(), kind="investigation",
+                  effort="low", pin=False, **fields):
         with closing(project.open_state(self.repo)) as db:
             spec = {"id": job, "title": job, "type": kind, "goal": "Test",
                     "milestone": "Test", "scope": "Test", "acceptance": ["Test"], "depends_on": list(dependencies)}
             if kind == "code":
                 spec["may_touch"] = ["example.txt"]
-            project.save_job(db, spec)
-            project.route(db, job, provider, "model-1", "low", "Fixture")
-            project.brief(db, job)
+            project.save_job(db, spec | fields)
+            if provider is not None:
+                if pin:
+                    self.cli("route", job, "--provider", provider, "--model", "model-1", "--effort", effort,
+                             "--reason", "Fixture", "--pin")
+                else:
+                    project.route(db, job, provider, "model-1", effort, "Fixture")
+                project.brief(db, job)
             with db:
                 db.execute("INSERT INTO job_claims VALUES (?, ?)", (job, json.dumps({"branch": None, "head": "head"})))
                 db.execute("UPDATE jobs SET state = 'claimed' WHERE id = ?", (job,))
@@ -86,6 +93,167 @@ class DispatchQueueTests(unittest.TestCase):
 
     def start_time(self, entry):
         return datetime.fromisoformat(entry["start_at"]).timestamp()
+
+    def ladders(self, providers=("codex", "agy"), **extra):
+        path = self.repo / ".agentrun/config.json"
+        config = json.loads(path.read_text())
+        config.update(extra)
+        config["routing"] = {"ladders": {
+            name: [{"model": "model-1", "effort": effort} for effort in ("low", "medium", "high")]
+            for name in providers}}
+        path.write_text(json.dumps(config))
+
+    def current_quota(self, codex, agy):
+        for provider, usage in (("codex", codex), ("agy", agy)):
+            self.reading(("primary", usage, self.now + 300), provider=provider)
+
+    def test_manual_dispatch_replaces_soft_limited_placeholder_and_records_decision(self):
+        self.now = int(time.time())
+        self.ladders()
+        self.claim_job(effort="medium")
+        self.current_quota(90, 10)
+        result = json.loads(self.cli("dispatch", "A", "--json"))
+        self.assertEqual((result["provider"], result["effort"], result["brief_version"]), ("agy", "medium", 2))
+        page = workspace.job_page_data(self.repo, "A")
+        decision = page["route_history"][-1]["confirmation"]
+        self.assertIn("soft threshold", decision["reason"])
+        self.assertIn("Worker: agy / model-1 / medium", page["brief"]["content"])
+        self.assertEqual(decision["placeholder_route"]["provider"], "codex")
+        self.assertEqual(decision["confirmed_route"]["provider"], "agy")
+        for entry in (self.inspect(), json.loads(self.cli("status", "--json"))["jobs"][0], page["job"]):
+            self.assertEqual(entry["placeholder_route"], decision["placeholder_route"])
+            self.assertEqual(entry["confirmed_route"], decision["confirmed_route"])
+            self.assertEqual(entry["confirmation_reason"], decision["reason"])
+        for rendered in (workspace.render_job(page), self.cli("status")):
+            for value in ("codex / model-1 / medium", "agy / model-1 / medium", "soft threshold"):
+                self.assertIn(value, rendered)
+        events = [json.loads(line) for line in (self.repo / ".agentrun/metrics/events.jsonl").read_text().splitlines()]
+        event, = [entry for entry in events if entry["event"] == "dispatch"]
+        self.assertEqual({key: event[key] for key in decision}, decision)
+        self.assertIsNone(event["quota_override_reason"])
+
+    def test_programmatic_dispatch_keeps_eligible_placeholder(self):
+        self.ladders()
+        self.claim_job(effort="medium")
+        self.current_quota(10, 5)
+        with patch.object(routing, "confirm", wraps=routing.confirm) as confirm:
+            result = self.send()
+        confirm.assert_called_once()
+        self.assertEqual((result["provider"], result["effort"], result["brief_version"]), ("codex", "medium", 1))
+        self.assertIn("Placeholder can run", self.inspect()["confirmation_reason"])
+
+    def test_confirmation_ignores_explicit_override_when_replacing_route(self):
+        self.ladders()
+        self.claim_job()
+        self.current_quota(90, 10)
+        with patch.object(attempts, "admit", wraps=attempts.admit) as admit:
+            result = attempts.dispatch(self.repo, "A", "manual request", clock=self.clock)
+        self.assertEqual(result["provider"], "agy")
+        self.assertTrue(all(call.args[7] is None for call in admit.call_args_list))
+        with closing(attempts.connect()) as db:
+            self.assertIsNone(attempts.item(db, result["id"])["override_reason"])
+
+    def test_uses_account_headroom_and_claude_manager_reserve(self):
+        self.ladders(providers=("claude", "codex", "agy"))
+        self.claim_job(provider="claude")
+        self.claude_reading((87, self.now + 300), (10, self.now + 300))
+        self.current_quota(10, 10)
+        (quota.quota_db().parent / "policy.json").write_text('{"account_concurrency": 1}')
+        with closing(attempts.connect()) as db, db:
+            db.execute("INSERT INTO interview_slots VALUES (?, ?, ?, ?, ?, ?)",
+                       ("slot", str(self.repo.parent), "codex", "default", 0, self.now + 300))
+        self.assertEqual(self.send()["provider"], "agy")
+        route = self.inspect()["route"]
+        self.assertIn("manager reserve", route["confirmation"]["reason"])
+        by_provider = {entry["route"]["provider"]: entry for entry in route["confirmation"]["inputs"]["candidates"]}
+        self.assertEqual(by_provider["codex"]["concurrency"]["account"], 1)
+        self.assertIn("Account worker concurrency", by_provider["codex"]["blocked"])
+
+    def test_prior_provisional_quota_refusal_favors_an_equivalent_route(self):
+        self.ladders(providers=("claude", "agy"))
+        self.claim_job(provider="claude")
+        self.current_quota(10, 10)
+        first = self.send()
+        self.assertEqual(first["provider"], "claude")
+        with closing(attempts.connect(self.repo)) as db, db:
+            profile = json.loads(attempts.item(db, first["id"])["profile"])
+            profile["quota_refusal"] = "Stopped by first quota reading"
+            db.execute("UPDATE attempts SET state = 'cancelled', profile = ?, result = ? WHERE id = ?",
+                       (json.dumps(profile), '{"state": "quota_refused"}', first["id"]))
+            db.execute("UPDATE project.jobs SET state = 'claimed' WHERE id = 'A'")
+        self.advance(1)
+        self.assertEqual(self.send()["provider"], "agy")
+        entry = self.inspect()
+        self.assertEqual(entry["placeholder_route"]["provider"], "claude")
+        self.assertIn("previously refused", entry["confirmation_reason"])
+
+    def test_queued_dispatch_confirms_at_the_start_using_refreshed_quota(self):
+        self.ladders()
+        self.claim_job()
+        self.current_quota(10, 90)
+        with patch.object(routing, "confirm", wraps=routing.confirm) as confirm:
+            entry = self.send(not_before="1m")
+            confirm.assert_not_called()
+            self.refresh.side_effect = lambda *_: self.current_quota(90, 10)
+            self.wait(entry)
+        confirm.assert_called_once()
+        self.assertEqual(self.inspect()["confirmed_route"]["provider"], "agy")
+        self.assertEqual({call.args for call in self.refresh.call_args_list}, {("codex", "default"), ("agy", "default")})
+
+    def test_cli_and_spec_pins_keep_the_route_and_queue_under_quota_pressure(self):
+        self.ladders()
+        self.current_quota(90, 10)
+        for job, fields in (("CLI", {"pin": True}), ("SPEC", {"route_pinned": True})):
+            with self.subTest(job=job):
+                self.claim_job(job, **fields)
+                with self.assertRaisesRegex(attempts.QuotaRefusal, "soft threshold"):
+                    self.send(job)
+                self.assertEqual(self.send(job, when_quota_allows=True)["reason"], "quota reset")
+                self.assertEqual(self.inspect(job)["placeholder_route"]["provider"], "codex")
+                self.assertIsNone(self.inspect(job)["confirmed_route"])
+                attempts.cancel(self.repo, job)
+        self.current_quota(10, 10)
+        self.assertEqual(self.send("SPEC")["provider"], "codex")
+        self.assertEqual(self.inspect("SPEC")["confirmation_reason"], "Pinned route")
+        with self.assertRaisesRegex(ValueError, "route_pinned must be a boolean"):
+            self.claim_job("INVALID", route_pinned="yes")
+
+    def test_no_placeholder_never_uses_a_higher_tier(self):
+        self.ladders()
+        self.claim_job(provider=None)
+        self.current_quota(90, 10)
+        evidence = {"profile": "fake", "eligible": [{"provider": "agy", "model": "model-1", "effort": "high", "score": 1}]}
+        with patch.object(routing, "recommend", return_value=evidence):
+            result = self.send()
+        self.assertEqual((result["provider"], result["effort"], result["brief_version"]), ("agy", "low", 1))
+        self.assertIsNone(self.inspect()["placeholder_route"])
+
+    def test_network_requirements_filter_codex_even_with_quota_available(self):
+        self.ladders(verification={"profiles": {"standard": [{"id": "test", "argv": ["run-checks"],
+                                                             "requires_network": True}], "plain": []}})
+        self.current_quota(10, 10)
+        self.claim_job("VERIFY", kind="code")
+        self.claim_job("BROWSER", kind="code", verification_profile="plain", acceptance=["Run the browser checks"])
+        for job in ("VERIFY", "BROWSER"):
+            self.assertEqual(self.send(job)["provider"], "agy")
+            self.assertIn("Codex network access", self.inspect(job)["confirmation_reason"])
+
+    def test_reviewed_cheaper_evidence_and_required_tools(self):
+        self.ladders()
+        path = self.repo / ".agentrun/config.json"
+        config = json.loads(path.read_text())
+        config["workers"]["codex"]["tools"] = ["compiler"]
+        path.write_text(json.dumps(config))
+        self.claim_job("KEEP", effort="medium", required_tools=["compiler"])
+        self.claim_job("CHEAP", effort="medium")
+        self.current_quota(10, 10)
+        evidence = {"profile": "fake", "eligible": [{"provider": "agy", "model": "model-1", "effort": "low",
+                     "score": 0.8, "uncertainty": "reviewed benchmark", "sample_size": 3, "mandatory_passes": 3}]}
+        with patch.object(routing, "recommend", return_value=evidence):
+            self.assertEqual(self.send("KEEP")["provider"], "codex")
+            result = self.send("CHEAP")
+        self.assertEqual((result["provider"], result["effort"]), ("agy", "low"))
+        self.assertIn("cheaper route", self.inspect("CHEAP")["confirmation_reason"])
 
     def test_immediate_admission_creates_an_ordinary_attempt(self):
         self.claim_job()
