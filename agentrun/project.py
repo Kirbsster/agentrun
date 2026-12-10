@@ -343,8 +343,11 @@ def render_brief(job_id, spec, selection):
         "Update every call site within approved ownership. Request a scope amendment if a caller is outside it.",
         "Do not change shared documentation unless it appears in may-touch.",
         "Keep outputs job-local. Do not publish, merge, or launch additional agents.",
-        f"Worker: {selection['provider']} / {selection['model']} / {selection['effort']}",
     ]
+    if selection is None:
+        output.append("Worker: chosen at dispatch")
+    else:
+        output.append(f"Worker: {selection['provider']} / {selection['model']} / {selection['effort']}")
     if spec["required_tools"]:
         output.append("Required tools: " + ", ".join(spec["required_tools"]))
     if spec["type"] != "code":
@@ -429,10 +432,10 @@ def brief(db, job_id, *, show=False):
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = get_job(db, job_id)
-        if row["state"] not in ("planned", "briefed") or not row["route"]:
-            raise ValueError("Job must have an explicit route and be planned or briefed")
+        if row["state"] not in ("planned", "briefed"):
+            raise ValueError("Job must be planned or briefed")
         spec = json.loads(row["spec"])
-        selection = json.loads(row["route"])
+        selection = json.loads(row["route"]) if row["route"] else None
         validate_brief_design(db, spec)
         saved = save_brief_version(db, job_id, spec, selection)
         db.execute("UPDATE jobs SET state = 'briefed' WHERE id = ?", (job_id,))

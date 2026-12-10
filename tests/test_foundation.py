@@ -45,14 +45,16 @@ class CliTests(unittest.TestCase):
         path = repo / "job.json"
         path.write_text(json.dumps(spec))
         self.run_cli("plan", "--repo", str(repo), "add", str(path), "--json")
-        self.assertIn("explicit route", self.run_cli("brief", "A1", "--repo", str(repo), "--json", code=1)["error"])
+        unrouted = self.run_cli("brief", "A1", "--repo", str(repo), "--show", "--json")
+        self.assertEqual(unrouted["version"], 1)
+        self.assertIn("Worker: chosen at dispatch", unrouted["content"])
         self.run_cli("route", "A1", "--repo", str(repo), "--provider", "claude", "--model", "haiku",
                      "--effort", "low", "--reason", "Bounded fix", "--json")
         result = self.run_cli("brief", "A1", "--repo", str(repo), "--show", "--json")
-        self.assertEqual(result["version"], 1)
+        self.assertEqual(result["version"], 2)
         self.assertIn("Update every call site", result["content"])
         self.assertIn("CHANGELOG.md", result["content"])
-        self.assertEqual(self.run_cli("brief", "A1", "--repo", str(repo), "--json")["version"], 1)
+        self.assertEqual(self.run_cli("brief", "A1", "--repo", str(repo), "--json")["version"], 2)
 
         second = repo / "second.json"
         second.write_text(json.dumps(dict(spec, id="A2", depends_on=["A1"])))
