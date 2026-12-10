@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -18,6 +19,7 @@ from . import attempts, claim, policy, processes, project, records, verify
 
 QUEUE_ACTIVE = ("running", "merging", "confirming")
 QUEUE_ERRORS = (OSError, ValueError, subprocess.TimeoutExpired)
+AUTO_DISPATCH_ERRORS = (*QUEUE_ERRORS, sqlite3.Error)
 
 
 def registry(repo, directory, job):
@@ -336,7 +338,6 @@ def finalize(db, repo, job, *, report_only):
     if (result := completed()) is not None:
         return result
     common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    transitioned = False
     with claim.repository_lock(common) as directory:
         if (result := completed()) is not None:
             return result
@@ -344,7 +345,6 @@ def finalize(db, repo, job, *, report_only):
         if "cleanup_context" not in columns:
             db.execute("ALTER TABLE completions ADD COLUMN cleanup_context TEXT")
         previous = db.execute("SELECT * FROM completions WHERE job = ?", (job,)).fetchone()
-        transitioned = previous is None
         if previous:
             result = json.loads(previous["details"])
             context = json.loads(previous["cleanup_context"]) if previous["cleanup_context"] else None
@@ -384,8 +384,8 @@ def finalize(db, repo, job, *, report_only):
         save(result["cleanup"])
         claim.record_path(repo, directory, job).unlink(missing_ok=True)
         cleanup(repo, info | context, result["cleanup"], save=save)
-    if transitioned:
-        auto_dispatch_dependents(db, repo, job)
+    # Also runs when an interrupted clean-up is retried; dispatched dependents are no longer eligible.
+    auto_dispatch_dependents(db, repo, job)
     return result
 
 
@@ -879,6 +879,15 @@ def update_waiting_auto_dispatch(repo, job, state, reason, *, wait_kind=None, **
         )
 
 
+def awaiting_auto_dispatch(db, job):
+    """Whether a queued dispatch belongs to auto-dispatch, on a connection with the project attached."""
+    return bool(db.execute(
+        "SELECT 1 FROM project.sqlite_master WHERE type = 'table' AND name = 'auto_dispatch'"
+    ).fetchone() and db.execute(
+        "SELECT 1 FROM project.auto_dispatch WHERE job = ? AND state = 'waiting'", (job,)
+    ).fetchone())
+
+
 def show_auto_dispatch(db, jobs):
     if not auto_dispatch_initialized(db):
         return
@@ -905,7 +914,7 @@ def _dispatch_dependent(db, repo, job_id, trigger_job, *, retry=False):
             db, repo, job_id, "waiting", f"Waiting for concurrency: {error}",
             trigger_job=trigger_job, wait_kind="concurrency",
         )
-    except (attempts.QuotaRefusal, ValueError, OSError, subprocess.TimeoutExpired) as error:
+    except AUTO_DISPATCH_ERRORS as error:
         state = "needs-route" if _is_no_route_error(error) else "refused"
         return record_auto_dispatch(db, repo, job_id, state, str(error), trigger_job=trigger_job)
     if "start_at" in result:
@@ -953,14 +962,14 @@ def auto_dispatch_dependents(db, repo, trigger_job):
                 continue
             try:
                 project.brief(db, dep_id)
-            except ValueError as error:
+            except AUTO_DISPATCH_ERRORS as error:
                 outcomes.append(record_auto_dispatch(
                     db, repo, dep_id, "refused", str(error), trigger_job=trigger_job,
                 ))
                 continue
             try:
                 claim.claim(db, repo, dep_id)
-            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            except AUTO_DISPATCH_ERRORS as error:
                 outcomes.append(record_auto_dispatch(
                     db, repo, dep_id, "refused", str(error), trigger_job=trigger_job,
                 ))

@@ -31,12 +31,27 @@ def wait_for_dispatch(repo, job, queue_id, *, clock=time.time, sleep=time.sleep)
                 result = attempts.dispatch(repo, job, None, waiter=waiter, clock=clock,
                                            when_quota_allows=bool(row["when_quota_allows"]))
             except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+                from . import lifecycle
+                requeued = False
                 with db:
                     db.execute("BEGIN IMMEDIATE")
+                    result = None
                     if attempts.owns_queue(attempts.queued_job(db, job), waiter):
-                        result = attempts.fail_queue(db, job, str(error) or type(error).__name__)
-                    else:
-                        result = None
+                        if (isinstance(error, attempts.ConcurrencyRefusal)
+                                and lifecycle.awaiting_auto_dispatch(db, job)):
+                            db.execute("DELETE FROM project.dispatch_queue WHERE job = ?", (job,))
+                            requeued = True
+                        else:
+                            result = attempts.fail_queue(db, job, str(error) or type(error).__name__)
+                if requeued:
+                    # Auto-dispatched jobs wait for a free slot instead of failing.
+                    lifecycle.update_waiting_auto_dispatch(
+                        repo, job, "waiting", f"Waiting for concurrency: {error}", wait_kind="concurrency",
+                    )
+                    # A slot may have freed before the wait was recorded.
+                    lifecycle.retry_waiting_auto_dispatch(repo)
+                    refresh_workspace(repo)
+                    break
                 if result is None:
                     refresh_workspace(repo)
                     raise

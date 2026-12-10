@@ -413,6 +413,49 @@ class AutoDispatchTests(unittest.TestCase):
         self.assertEqual(jobs["B"]["state"], "running")
         self.assertEqual(jobs["B"]["auto_dispatch"]["state"], "dispatched")
 
+    def test_queued_dependent_refused_for_concurrency_waits_and_retries(self):
+        self.reading(("primary", 90, self.now + 3600), provider="codex")
+        self.reading(("gemini-5h", 90, self.now + 3600), provider="agy")
+        self.prepare_report_for_accept("A")
+        self.add_job("B", dependencies=("A",), provider="codex")
+        self.cli("accept", "A")
+        with closing(project.open_state(self.repo)) as db:
+            queue_id = db.execute("SELECT id FROM dispatch_queue WHERE job = 'B'").fetchone()["id"]
+
+        self.now += 4000
+        self.reading(("primary", 10, self.now + 3600), provider="codex")
+        self.reading(("gemini-5h", 10, self.now + 3600), provider="agy")
+        self.write_config(project_concurrency=1)
+        self.add_job("BUSY", provider="codex")
+        with closing(project.open_state(self.repo)) as db:
+            project.brief(db, "BUSY")
+            self._fake_claim(db, self.repo, "BUSY")
+        busy = attempts.dispatch(self.repo, "BUSY", None)
+        with patch.object(supervisor, "refresh_workspace"):
+            self.assertEqual(supervisor.wait_for_dispatch(self.repo, "B", queue_id, clock=lambda: self.now), 0)
+
+        jobs = {job["id"]: job for job in json.loads(self.cli("status", "--json"))["jobs"]}
+        self.assertEqual(jobs["B"]["state"], "claimed")
+        self.assertEqual(jobs["B"]["auto_dispatch"]["wait_kind"], "concurrency")
+        self.assertNotIn("dispatch_queue", jobs["B"])
+
+        with closing(attempts.connect()) as db:
+            attempts.finish(db, busy["id"], "exited", 0)
+        jobs = {job["id"]: job for job in json.loads(self.cli("status", "--json"))["jobs"]}
+        self.assertEqual(jobs["B"]["state"], "running")
+        self.assertEqual(jobs["B"]["auto_dispatch"]["state"], "dispatched")
+
+    def test_rerun_after_interrupted_cleanup_triggers_auto_dispatch(self):
+        self.prepare_code_for_merge("A")
+        self.add_job("B", dependencies=("A",), provider="codex")
+        with patch.object(lifecycle, "cleanup", side_effect=KeyboardInterrupt), \
+                closing(project.open_state(self.repo)) as db, self.assertRaises(KeyboardInterrupt):
+            lifecycle.finalize(db, self.repo, "A", report_only=False)
+        self.cli("merged", "A")
+
+        jobs = {job["id"]: job for job in json.loads(self.cli("status", "--json"))["jobs"]}
+        self.assertEqual(jobs["B"]["auto_dispatch"]["state"], "dispatched")
+
     def test_launch_failure_during_auto_dispatch_does_not_deadlock(self):
         self.prepare_report_for_accept("A")
         self.add_job("B", dependencies=("A",), provider="codex")
