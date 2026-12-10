@@ -179,17 +179,16 @@ def record_path(repo, directory, job):
 
 
 def reserve(repo, directory, job_id, row, spec):
-    route = json.loads(row["route"])
-    branch = f"{route['provider']}/{job_id}" if spec["type"] == "code" else None
     reservation = record_path(repo, directory, job_id)
     if reservation.exists():
         if reservation.is_symlink():
             raise ValueError("Claim record must not be a symlink")
         record = json.loads(reservation.read_text(encoding="utf-8"))
-        if record["job"] != job_id or record["repo"] != str(repo) or record["branch"] != branch:
+        if record["job"] != job_id or record["repo"] != str(repo):
             raise ValueError("Existing claim does not match the current job")
         return reservation, record
 
+    branch = f"agentrun/{job_id}" if spec["type"] == "code" else None
     for path in directory.glob("*.json"):
         if path.is_symlink():
             raise ValueError("Unexpected symlink in the claim registry")
@@ -201,7 +200,7 @@ def reserve(repo, directory, job_id, row, spec):
     if destination.is_symlink():
         raise ValueError("Worktree parent must not be a symlink")
     destination.mkdir(mode=0o700, exist_ok=True)
-    worktree = destination / f"{route['provider']}-{job_id}-{reservation.stem[:10]}"
+    worktree = destination / f"agentrun-{job_id}-{reservation.stem[:10]}"
     if worktree.exists() or worktree.is_symlink() or worktree in worktrees(repo):
         raise ValueError("Claim worktree already exists without a runner reservation")
     if branch and ref_exists(repo, f"refs/heads/{branch}"):

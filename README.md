@@ -123,7 +123,6 @@ Install with `python3 -m pip install -e .` in a virtual environment, or use
 ```sh
 agentrun init --repo /path/to/target --project Demo
 agentrun plan --repo /path/to/target add job.json
-agentrun route A1 --repo /path/to/target --provider claude --model haiku --effort low --reason 'Bounded change'
 agentrun brief A1 --repo /path/to/target --show
 agentrun claim A1 --repo /path/to/target
 agentrun status --repo /path/to/target --json
@@ -148,11 +147,16 @@ A minimal code job in `job.json` looks like this.
 
 ## Claim a job
 
+You can brief and claim a planned job before choosing a route. The brief marks the worker
+as chosen at dispatch, and dispatch records the selected route and regenerates the brief.
+
 Claim uses the target Git repository's `origin/main`. Code jobs require a GitHub.com origin,
 configured Git commit identity, and authenticated `git` and `gh` with branch and PR access.
-Claim reserves the job's scope across the repository, creates a sibling worktree, and opens
-a draft PR from a runner-owned branch. A report-only claim creates a detached worktree without
-a push or PR. The dispatch permission profile will enforce its read-only policy.
+Claim reserves the job's scope across the repository and creates a sibling worktree named
+`agentrun-<JOB>-<key>`. A new code claim opens a draft PR from `agentrun/<JOB>`.
+A report-only claim creates a detached worktree without a push or PR. The dispatch permission
+profile will enforce its read-only policy. Existing claims continue to use their recorded
+branch and worktree.
 
 If a claim is interrupted, run the same `claim` command to reconcile its worktree, branch,
 and draft PR. The runner preserves unexpected work and reports the obstruction. On a completed

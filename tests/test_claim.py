@@ -8,11 +8,12 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agentrun import claim, verify
+from agentrun import claim, project, quota, verify
 
 
 class GitHubOriginTests(unittest.TestCase):
@@ -257,9 +258,21 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         } | ({"merge": merge} if merge else {})))
         args = ("--repo", str(self.repo))
         self.cli("plan", *args, "add", str(spec))
-        self.cli("route", *args, job, "--provider", provider, "--model", "haiku" if provider == "claude" else "gpt-6.2-sol",
-                 "--effort", "low", "--reason", "Test")
-        self.cli("brief", *args, job)
+        if provider is not None:
+            self.cli("route", *args, job, "--provider", provider,
+                     "--model", "haiku" if provider == "claude" else "gpt-6.2-sol",
+                     "--effort", "low", "--reason", "Test")
+        return self.cli("brief", *args, job, "--show")
+
+    def reserve_legacy_claim(self, job):
+        common = self.git("rev-parse", "--path-format=absolute", "--git-common-dir")
+        with patch.dict(os.environ, self.env), closing(project.open_state(self.repo)) as db, \
+                claim.repository_lock(common) as directory:
+            row = project.get_job(db, job)
+            path, record = claim.reserve(self.repo, directory, job, row, json.loads(row["spec"]))
+            record["branch"] = f"codex/{job}"
+            record["worktree"] = str(Path(record["worktree"]).with_name(f"codex-{job}-{path.stem[:10]}"))
+            claim.store_record(path, record)
 
     def test_code_claim_recovers_after_draft_was_created(self):
         self.brief("A1", scope=["src/a.py"])
@@ -268,12 +281,13 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         self.assertIn("gh pr create", failed["error"])
         claimed = self.cli("claim", *args)
         self.assertEqual(claimed["state"], "claimed")
-        self.assertEqual(claimed["branch"], "codex/A1")
+        self.assertEqual(claimed["branch"], "agentrun/A1")
+        self.assertRegex(Path(claimed["worktree"]).name, r"^agentrun-A1-[0-9a-f]{10}$")
         self.assertEqual(claimed["pr"]["number"], 1)
         self.assertEqual(claimed, self.cli("claim", *args))
         self.assertEqual(self.git("diff", "--name-only", claimed["base"], claimed["head"]), "")
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=claimed["worktree"]), claimed["head"])
-        self.assertEqual(list(json.loads(self.pull_requests.read_text())), ["codex/A1"])
+        self.assertEqual(list(json.loads(self.pull_requests.read_text())), ["agentrun/A1"])
         status = self.cli("status", "--repo", str(self.repo))
         self.assertEqual(status["jobs"][0]["claim"]["pr"], claimed["pr"])
 
@@ -311,18 +325,21 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
 
     def test_claim_preserves_a_preexisting_remote_branch(self):
         expected = self.git("rev-parse", "main")
-        self.git("push", "-q", "origin", "main:refs/heads/codex/A1")
+        self.git("push", "-q", "origin", "main:refs/heads/agentrun/A1")
         self.brief("A1", scope=["src/a.py"])
         rejected = self.cli("claim", "--repo", str(self.repo), "A1", code=1)
         self.assertIn("remote claim branch already exists", rejected["error"])
-        self.assertEqual(self.git("rev-parse", "refs/heads/codex/A1", cwd=self.origin), expected)
+        self.assertEqual(self.git("rev-parse", "refs/heads/agentrun/A1", cwd=self.origin), expected)
         self.assertFalse(self.pull_requests.exists())
 
-    def test_dispatch_and_collect_a_local_worker(self):
+    def test_dispatch_and_collect_a_local_worker_on_a_legacy_claim(self):
         self.brief("RUN", scope=["src/a.py"])
         args = ("--repo", str(self.repo), "RUN")
+        self.reserve_legacy_claim("RUN")
         self.cli("claim", *args, code=1)
-        self.cli("claim", *args)
+        owned = self.cli("claim", *args)
+        self.assertEqual(owned["branch"], "codex/RUN")
+        self.assertRegex(Path(owned["worktree"]).name, r"^codex-RUN-[0-9a-f]{10}$")
         (self.repo / ".agentrun/config.json").write_text(json.dumps({
             "workers": {"codex": {"subscription_only": True, "refresh_quota": False}},
             "verification": {"profiles": {"standard": [{"id": "test", "argv": [sys.executable, "-c",
@@ -357,16 +374,19 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         self.cli("verify", *args)
         ready = self.cli("ready", *args)
         self.assertEqual(ready["state"], "ready")
-        self.assertEqual(self.git("rev-parse", "refs/heads/codex/RUN", cwd=self.origin), ready["head"])
+        ref = f"refs/heads/{owned['branch']}"
+        self.assertEqual(self.git("rev-parse", ref, cwd=self.origin), ready["head"])
         self.assertIn("has not confirmed", self.cli("merged", *args, code=1)["error"])
         prs = json.loads(self.pull_requests.read_text())
-        prs["codex/RUN"] |= {"state": "MERGED", "mergedAt": "2026-12-05T20:00:00Z"}
+        prs[owned["branch"]] |= {"state": "MERGED", "mergedAt": "2026-12-05T20:00:00Z"}
         self.pull_requests.write_text(json.dumps(prs))
         claimed = self.cli("status", "--repo", str(self.repo))["jobs"][0]["claim"]
         done = self.cli("merged", *args)
         self.assertEqual(done["state"], "merged")
         self.assertEqual(done["cleanup"], self.removed_cleanup())
         self.assertFalse(Path(claimed["worktree"]).exists())
+        self.assert_branch_absent(ref, cwd=self.repo)
+        self.assert_branch_absent(ref, cwd=self.origin)
         page = self.cli("workspace", "--repo", str(self.repo), "build")
         html = Path(page["file"]).read_text()
         self.assertIn('id="job-RUN"', html)
@@ -376,6 +396,46 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         (self.repo / ".agentrun/config.json").write_text(json.dumps({"workers": {"codex": {
             "subscription_only": True, "refresh_quota": False,
         }}}))
+
+    def dispatch_with_confirmed_codex_route(self, placeholder):
+        self.configure_test_workers()
+        config_path = self.repo / ".agentrun/config.json"
+        config = json.loads(config_path.read_text())
+        config["routing"] = {"ladders": {
+            "claude": [{"model": model, "effort": "low"} for model in ("haiku", "sonnet")],
+            "codex": [{"model": "gpt-6.2-sol", "effort": effort} for effort in ("low", "medium")],
+        }}
+        config_path.write_text(json.dumps(config))
+        now = int(time.time())
+        with patch.dict(os.environ, self.env), closing(quota.connect(quota.quota_db())) as db, db:
+            windows = [{"window": "primary", "used_percentage": 10, "resets_at": now + 300}]
+            db.execute("INSERT INTO provider_quota VALUES ('codex', 'default', ?, ?)", (json.dumps(windows), now))
+
+        brief = self.brief("A1", scope=["src/a.py"], provider=placeholder)
+        if placeholder is None:
+            self.assertIn("Worker: chosen at dispatch", brief["content"])
+        args = ("--repo", str(self.repo), "A1")
+        self.cli("claim", *args, code=1)
+        owned = self.cli("claim", *args)
+        self.assertEqual(owned["branch"], "agentrun/A1")
+        self.assertRegex(Path(owned["worktree"]).name, r"^agentrun-A1-[0-9a-f]{10}$")
+        sent = self.cli("dispatch", *args)
+        self.assertEqual((sent["provider"], sent["effort"], sent["brief_version"]), ("codex", "low", 2))
+        self.assertEqual(self.cli("wait", *args, "--timeout", "10")["state"], "exited")
+        self.assertEqual(self.cli("collect", *args)["state"], "returned")
+        with closing(project.open_state(self.repo)) as db:
+            content = db.execute("SELECT content FROM briefs WHERE job_id = 'A1' AND version = 2").fetchone()[0]
+        self.assertIn("Worker: codex / gpt-6.2-sol / low", content)
+        status = self.cli("status", "--repo", str(self.repo))["jobs"][0]
+        self.assertEqual(status["claim"], {key: value for key, value in owned.items() if key != "state"})
+        self.assertEqual(status["placeholder_route"]["provider"] if status["placeholder_route"] else None, placeholder)
+        self.assertEqual(list(json.loads(self.pull_requests.read_text())), ["agentrun/A1"])
+
+    def test_dispatch_selects_a_starting_tier_after_claim_without_route(self):
+        self.dispatch_with_confirmed_codex_route(None)
+
+    def test_dispatch_replaces_placeholder_without_changing_claim(self):
+        self.dispatch_with_confirmed_codex_route("claude")
 
     def ready_for_cleanup(self, *, generated=()):
         args = ("--repo", str(self.repo), "CLEAN")
@@ -721,16 +781,16 @@ os.execv(git, [git, *args])
         dispatched = self.cli("handoff", *args, "start", "CLOUD", "--kind", "cloud", "--session", "cloud-session",
                               "--override-quota", "Fake account fixture")
         self.assertEqual(dispatched["state"], "external")
-        self.assertIn("reserved branch claude/CLOUD", Path(dispatched["brief_file"]).read_text())
+        self.assertIn("reserved branch agentrun/CLOUD", Path(dispatched["brief_file"]).read_text())
         clone = self.repo.parent / "cloud-worker"
-        self.git("clone", "-q", "--branch", "claude/CLOUD", str(self.origin), str(clone))
+        self.git("clone", "-q", "--branch", "agentrun/CLOUD", str(self.origin), str(clone))
         self.git("config", "user.name", "Cloud Worker", cwd=clone)
         self.git("config", "user.email", "cloud@example.invalid", cwd=clone)
         (clone / "src").mkdir()
         (clone / "src/a.py").write_text("value = 42\n")
         self.git("add", "src/a.py", cwd=clone)
         self.git("commit", "-qm", "cloud result", cwd=clone)
-        self.git("push", "-q", "origin", "claude/CLOUD", cwd=clone)
+        self.git("push", "-q", "origin", "agentrun/CLOUD", cwd=clone)
         head = self.git("rev-parse", "HEAD", cwd=clone)
         result = clone / "received.json"
         receipt = {"session_id": "wrong-session", "head": head, "model": "haiku",
@@ -766,10 +826,12 @@ os.execv(git, [git, *args])
             "verification": {"mandatory": commands[:1], "profiles": {"standard": commands[1:]}, "flake_repeats": 1},
         }))
 
-    def queued_fixture(self, job, *, merge=None):
+    def queued_fixture(self, job, *, merge=None, legacy=False):
         name = f"src/{job}.py"
         args = ("--repo", str(self.repo), job)
         self.brief(job, scope=[name], merge=merge)
+        if legacy:
+            self.reserve_legacy_claim(job)
         self.cli("claim", *args, code=1)
         owned = self.cli("claim", *args)
         worktree = Path(owned["worktree"])
@@ -849,7 +911,7 @@ os.execv(git, [git, *args])
         self.assertFalse(self.queue("resume")["paused"])
         self.wait_until(lambda: self.project_states()["KEEP"] == "merged")
         self.assertEqual(self.project_states()["REMOVE"], "ready")
-        self.assertEqual([row["branch"] for row in self.queue_merges()], ["codex/KEEP"])
+        self.assertEqual([row["branch"] for row in self.queue_merges()], ["agentrun/KEEP"])
 
     def test_merge_queue_retests_if_main_moves_after_publication(self):
         self.configure_merge_queue(method="squash")
@@ -887,8 +949,8 @@ os.execv(%r, ["git", *sys.argv[1:]])
         self.assertEqual((self.repo / "main-first").read_text(), "dirty manager file\n")
         self.assertEqual((self.repo / "untracked-manager").read_text(), "preserve\n")
         self.assertFalse(Path(owned["worktree"]).exists())
-        self.assert_branch_absent("refs/heads/codex/RACE", cwd=self.origin)
-        self.assert_branch_absent("refs/heads/codex/RACE", cwd=self.repo)
+        self.assert_branch_absent("refs/heads/agentrun/RACE", cwd=self.origin)
+        self.assert_branch_absent("refs/heads/agentrun/RACE", cwd=self.repo)
 
         merges = self.queue_merges()
         self.assertEqual([(row["base"], row["method"]) for row in merges], [(latest, "squash")])
@@ -898,7 +960,7 @@ os.execv(%r, ["git", *sys.argv[1:]])
         self.assertEqual(checks[-1][1], merges[0]["head"])
         history = [json.loads(line) for line in git_log.read_text().splitlines()]
         pushes = [argv for _, argv in history if "push" in argv]
-        ref = "refs/heads/codex/RACE"
+        ref = "refs/heads/agentrun/RACE"
         self.assertEqual(len(pushes), 3)
         self.assertIn(f"--force-with-lease={ref}:{owned['ready']['head']}", pushes[0])
         self.assertIn(f"--force-with-lease={ref}:{checks[0][1]}", pushes[1])
@@ -919,14 +981,14 @@ os.execv(%r, ["git", *sys.argv[1:]])
             spec["leave_alone"] = ["src/SCOPE.py"]
             db.execute("UPDATE jobs SET spec = ? WHERE id = 'SCOPE'", (json.dumps(spec),))
         prs = json.loads(self.pull_requests.read_text())
-        prs["codex/DRAFT"]["isDraft"] = True
-        prs["codex/REVIEW"]["latestReviews"] = [{"state": "CHANGES_REQUESTED"}]
+        prs["agentrun/DRAFT"]["isDraft"] = True
+        prs["agentrun/REVIEW"]["latestReviews"] = [{"state": "CHANGES_REQUESTED"}]
         self.pull_requests.write_text(json.dumps(prs))
         self.main_commit("src/CONFLICT.py", "conflicting main\n")
         self.main_commit("gate", "fail this profile only for FAIL\n")
         self.queue("resume")
         self.wait_until(lambda: self.project_states()["NEXT"] == "merged")
-        self.assertEqual([row["branch"] for row in self.queue_merges()], ["codex/NEXT"])
+        self.assertEqual([row["branch"] for row in self.queue_merges()], ["agentrun/NEXT"])
         states, entries = self.project_states(), self.queue_states()
         for job, reason in expected.items():
             with self.subTest(job=job):
@@ -961,13 +1023,13 @@ os.execv(%r, ["git", *sys.argv[1:]])
             self.assertEqual(contender.returncode, 0, error)
         self.assertEqual(self.project_states(), {"FIRST": "merged", "SECOND": "merged"})
         first, second = self.queue_merges()
-        self.assertEqual((first["branch"], second["branch"]), ("codex/FIRST", "codex/SECOND"))
+        self.assertEqual((first["branch"], second["branch"]), ("agentrun/FIRST", "agentrun/SECOND"))
         self.assertEqual(second["base"], first["tip"])
 
     def test_merge_queue_recover_reconciles_crash_after_starting_merge(self):
         self.configure_merge_queue()
         self.queue("pause")
-        self.queued_fixture("CRASH")
+        self.queued_fixture("CRASH", legacy=True)
         self.queued_fixture("AFTER")
         gate = self.repo.parent / "allow-merge"
         self.env["FAKE_MERGE_GATE"] = str(gate)
@@ -988,7 +1050,7 @@ os.execv(%r, ["git", *sys.argv[1:]])
             return next((row for row in result if row["job"] == "CRASH"), None)
         self.assertIn("recovered · merged", self.wait_until(recovered)["recovery"])
         self.wait_until(lambda: self.project_states()["AFTER"] == "merged")
-        self.assertEqual([row["branch"] for row in self.queue_merges()], ["codex/CRASH", "codex/AFTER"])
+        self.assertEqual([row["branch"] for row in self.queue_merges()], ["codex/CRASH", "agentrun/AFTER"])
 
     def test_merge_queue_ready_starts_runner_when_unpaused(self):
         self.configure_merge_queue(method="rebase")
