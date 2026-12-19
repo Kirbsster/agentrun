@@ -10,6 +10,7 @@ DEFAULT_MERGE = {"mode": "manual", "method": "merge", "protected_paths": [], "re
 DEFAULT_AUTO_DISPATCH = {"mode": "off"}
 DEFAULT_PROJECT = {
     "project_concurrency": 2,
+    "report_probes": False,
     "workers": {},
     "verification": {"profiles": {"standard": []}, "mandatory": [], "generated": [], "known_flaky": []},
     "workspace": {"publish_interval_seconds": 300, "public_jobs": {}, "designs": {}},
@@ -112,6 +113,13 @@ def project_defaults():
                 raise ValueError(f"{path}.account: {exc}") from exc
         if "subscription_only" in profile and type(profile["subscription_only"]) is not bool:
             raise ValueError(f"{path}.subscription_only must be a boolean")
+        if "sandbox" in profile and type(profile["sandbox"]) is not bool:
+            raise ValueError(f"{path}.sandbox must be a boolean")
+        if "network" in profile and type(profile["network"]) is not bool:
+            raise ValueError(f"{path}.network must be a boolean")
+
+    if "report_probes" in defaults and type(defaults["report_probes"]) is not bool:
+        raise ValueError("project_defaults.report_probes must be a boolean")
 
     try:
         routing.ladders(defaults)
@@ -126,6 +134,8 @@ def project_defaults():
         workspace_seed["port_range"] = ports
     if workspace_seed:
         seed["workspace"] = workspace_seed
+    if "report_probes" in defaults:
+        seed["report_probes"] = defaults["report_probes"]
     if "workers" in defaults:
         seed["workers"] = workers
     if "ladders" in defaults.get("routing", {}):

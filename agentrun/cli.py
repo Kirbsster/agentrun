@@ -47,6 +47,7 @@ def parse_args(argv):
     actions = plan.add_subparsers(dest="action", required=True)
     for action in ("add", "edit"):
         add_command(actions, action).add_argument("file", type=Path)
+    add_command(actions, "remove").add_argument("job")
     add_command(actions, "list")
 
     route = project_command("route")
@@ -64,6 +65,10 @@ def parse_args(argv):
     brief.add_argument("job")
     brief.add_argument("--show", action="store_true")
     project_command("claim").add_argument("job")
+    unclaim_cmd = project_command("unclaim")
+    unclaim_cmd.add_argument("job")
+    unclaim_cmd.add_argument("--force", action="store_true",
+                             help="Discard local changes or commits in the claim worktree")
     for name in ("dispatch", "followup", "retry", "escalate"):
         execution = project_command(name)
         execution.add_argument("job")
@@ -179,9 +184,20 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def configured_account(repo, provider):
+    try:
+        workers = policy.settings(repo).get("workers", {})
+    except (OSError, ValueError):
+        return "default"
+    entry = workers.get(provider) if isinstance(workers, dict) else None
+    if isinstance(entry, dict) and isinstance(entry.get("account"), str) and entry["account"]:
+        return entry["account"]
+    return "default"
+
+
 def quota_command(args):
     provider = args.provider or "claude"
-    account = "default" if args.account is None else args.account
+    account = configured_account(args.repo, provider) if args.account is None else args.account
     if (args.capture_claude_statusline or args.claude_settings) and provider != "claude":
         raise ValueError("Claude status-line options require the Claude provider")
     if args.max_age <= 0:
@@ -422,6 +438,9 @@ def run(args):
             with args.file.open(encoding="utf-8") as file:
                 result = project.save_job(db, json.load(file), replace=args.action == "edit")
             return result, f"{result['id']} · {result['state']}"
+        if args.command == "plan" and args.action == "remove":
+            result = project.remove_job(db, args.job)
+            return result, f"{result['id']} · removed"
         if args.command == "route":
             selection = (args.provider, args.model, args.effort, args.reason)
             if not args.pin and not any(value is not None for value in selection):
@@ -430,7 +449,15 @@ def run(args):
             if not all(value is not None for value in selection):
                 raise ValueError("Explicit routing requires --provider, --model, --effort and --reason")
             result = project.route(db, args.job, args.provider, args.model, args.effort, args.reason, pin=args.pin)
-            return result, f"{args.job} · {args.provider} / {args.model} / {args.effort}"
+            ladders = routing.ladders(policy.settings(repo))
+            tiers = ladders.get(args.provider)
+            summary = f"{args.job} · {args.provider} / {args.model} / {args.effort}"
+            if tiers and (args.model, args.effort) not in [(t["model"], t["effort"]) for t in tiers]:
+                warning = f"{args.provider} / {args.model} / {args.effort} is not on routing.ladders.{args.provider}"
+                result["on_ladder"] = False
+                result["warning"] = warning
+                summary += f" · warning: {warning}"
+            return result, summary
         if args.command == "brief":
             result = project.brief(db, args.job, show=args.show)
             return result, result.get("content") or f"{args.job} · brief v{result['version']}"
@@ -438,6 +465,9 @@ def run(args):
             result = claim.claim(db, args.repo, args.job)
             location = result["pr"]["url"] if result["pr"] else result["worktree"]
             return result, f"{args.job} · claimed · {location}"
+        if args.command == "unclaim":
+            result = lifecycle.unclaim(db, repo, args.job, force=args.force)
+            return result, f"{args.job} · unclaimed · {result['state']}"
         if args.command == "verify":
             result = lifecycle.verify_job(db, repo, args.job, override_worker_status=args.override_worker_status)
             return result, f"{args.job} · verification {result['status']}"
@@ -483,9 +513,9 @@ def run(args):
 
 def update_outputs(args, result):
     command = args.command
-    changes = {"init", "route", "brief", "claim", "dispatch", "followup", "retry", "escalate", "collect", "cancel", "recover",
+    changes = {"init", "route", "brief", "claim", "unclaim", "dispatch", "followup", "retry", "escalate", "collect", "cancel", "recover",
                "verify", "ready", "merged", "accept", "lesson", "handoff"}
-    if (command not in changes and not (command == "plan" and args.action in ("add", "edit"))
+    if (command not in changes and not (command == "plan" and args.action in ("add", "edit", "remove"))
             and not (command == "merge-queue" and args.action != "status")
             and not (command == "feedback" and args.action in ("import", "resolve"))):
         return

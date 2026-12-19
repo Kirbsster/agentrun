@@ -35,6 +35,10 @@ AGY_RESUME_MESSAGE = (
     "foreground), commit completed in-scope work, and then reply with the four field lines: "
     "COMMITS|PR, STATUS, TESTS, UNSURE."
 )
+CLAUDE_DONTASK_HINT = (
+    "\nUse Edit or Write for file changes. Under dontAsk permissions, issue one simple command per Bash call "
+    "(no cd prefixes, '&&', ';', pipes, or heredocs).\n"
+)
 
 
 class QuotaRefusal(ValueError):
@@ -411,7 +415,7 @@ def prepare_worker(repo, worktree, config, provider, start, waiter, handoff, det
             raise ValueError("Cloud handoffs require a code claim with a reserved branch")
     elif start is None:
         adapters.auth(provider, repo)
-        adapters.preflight(provider, worktree)
+        adapters.preflight(provider, worktree, profile=profile)
     refresh_error = None
     if start is None and provider != "claude" and (waiter is not None or profile.get("refresh_quota", True)):
         try:
@@ -698,8 +702,10 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             else:
                 route_snapshot = json.loads(current["route"]) | {"cli_version": cli_version}
             runtime = spec["runtime_seconds"]
-            selected_profile = {key: profile[key] for key in ("allow_git_metadata", "allowed_tools", "commit_trailer", "network")
+            selected_profile = {key: profile[key] for key in ("allow_git_metadata", "allowed_tools", "commit_trailer", "network", "sandbox")
                                 if key in profile}
+            if project.report_probes_enabled(config, spec):
+                selected_profile["report_probes"] = True
             selected_profile.update(mode=mode, note=note, session=session, start_head=start_head,
                                     prior_attempt=previous["id"] if previous else None, report_anchor=anchor, handoff=handoff)
             if assumed:
@@ -985,8 +991,11 @@ def payload(repo, db, row):
         if not isinstance(trailer, str) or len(trailer) > 240 or not trailer.isprintable():
             raise ValueError("commit_trailer must be a single printable line")
         brief += f"\nApply this configured attribution to your commits: {trailer}\n"
-    if spec["type"] == "code" and json.loads(row["route"])["provider"] == "agy":
+    route_provider = json.loads(row["route"])["provider"]
+    if spec["type"] == "code" and route_provider == "agy":
         brief += AGY_FOREGROUND
+    if spec["type"] == "code" and route_provider == "claude" and not profile.get("sandbox"):
+        brief += CLAUDE_DONTASK_HINT
     for dependency in spec["depends_on"]:
         parent = db.execute("SELECT state FROM project.jobs WHERE id = ?", (dependency,)).fetchone()
         if parent["state"] != "accepted":
@@ -996,8 +1005,13 @@ def payload(repo, db, row):
         brief += f"\nAccepted report dependency {dependency}: {artifact['path']} (SHA-256 {artifact['sha256']}).\n"
     if spec["type"] != "code":
         cwd = report_workdir(repo, profile.get("report_anchor", row["id"]))
+        probe_note = (
+            " You may run read-only probe scripts, tests, or browser checks and save supporting artifacts "
+            "in your current artifact directory without modifying the snapshot."
+            if profile.get("report_probes") else ""
+        )
         brief += (f"\nRead repository files from this detached snapshot: {worktree}\n"
-                  "Write the requested report to report.md in your current artifact directory. "
+                  f"Write the requested report to report.md in your current artifact directory.{probe_note} "
                   "Do not write to the snapshot. Then return the four-line reply.\n")
     handoff = profile.get("handoff")
     if handoff:

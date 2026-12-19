@@ -2,6 +2,7 @@
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -9,7 +10,14 @@ from . import policy, processes
 
 REPLY_FIELDS = ("COMMITS|PR", "STATUS", "TESTS", "UNSURE")
 REPLY_FIELD_MAP = {field.casefold(): field for field in REPLY_FIELDS}
-SUITE = re.compile(r"([A-Za-z0-9_.-]+):?\s+(\d+) passed(?:\s+(\d+) failed)?(?:\s+(\d+) skipped)?")
+SUITE = re.compile(
+    r"([A-Za-z0-9_.-]+):?\s+(\d+)\s+passed"
+    r"(?:[,\s]+(\d+)\s+failed)?"
+    r"(?:[,\s]+(\d+)\s+skipped)?"
+    r"(?:\s+\([^()\r\n]+\))?",
+    re.IGNORECASE,
+)
+MULTILINE_CONTINUATION = re.compile(r"^(?:\s{2,}|\t|\s*[-*+]\s+|\s*\d+[.)]\s+)(.+)$")
 TOKEN_FIELDS = {
     "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
     "reasoning_output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens",
@@ -37,7 +45,15 @@ def auth(provider, cwd):
             raise ValueError("Claude dispatch requires a claude.ai subscription login")
 
 
-def preflight(provider, cwd):
+def preflight(provider, cwd, profile=None):
+    if provider == "claude":
+        if isinstance(profile, dict) and profile.get("sandbox") is True:
+            missing = [tool for tool in ("bwrap", "socat") if shutil.which(tool) is None]
+            if missing:
+                raise ValueError(
+                    f"Claude sandbox requires {', '.join(missing)} on PATH (e.g. apt install bubblewrap socat)"
+                )
+        return
     if provider != "codex":
         return
     env = policy.worker_env(provider)
@@ -64,6 +80,7 @@ def version(provider, cwd):
 
 
 CODEX_WORKTREE_GIT_PROFILE = "agentrun_worktree_git"
+CODEX_REPORT_PROFILE = "agentrun_report"
 
 
 def _toml_string(value):
@@ -113,24 +130,42 @@ def codex_worktree_permission_overrides(worktree, *, git_dir=None, common=None, 
     ]
 
 
+def codex_report_permission_overrides(source_root=None, *, network=False):
+    profile = CODEX_REPORT_PROFILE
+    args = [
+        "-c", f"default_permissions={_toml_string(profile)}",
+        "-c", f"permissions.{profile}.extends={_toml_string(':workspace')}",
+    ]
+    if source_root is not None:
+        snapshot = str(Path(source_root).resolve())
+        args.extend(["-c", f'permissions.{profile}.filesystem={{{_toml_string(snapshot)} = "read"}}'])
+    if network:
+        args.extend(["-c", f"permissions.{profile}.network.enabled=true"])
+    return args
+
+
 def command(route, worktree, directory, content, worker_kind, profile, common=None, *, session=None, source_root=None, git_dir=None):
     if session is not None and not session_identifier(session):
         raise ValueError("Invalid provider session identifier")
     provider, model, effort = (route[key] for key in ("provider", "model", "effort"))
     report = worker_kind != "code"
+    report_probes = profile.get("report_probes", False)
+    if type(report_probes) is not bool:
+        raise ValueError("report_probes must be a boolean")
     if provider == "codex":
         network = profile.get("network", False)
         if type(network) is not bool:
             raise ValueError("workers.codex.network must be a boolean")
-        network = network and not report
         allow_git = profile.get("allow_git_metadata") is True and not report
-        if allow_git:
+        if report and report_probes:
+            sandbox_args = codex_report_permission_overrides(source_root, network=network)
+        elif allow_git:
             sandbox_args = codex_worktree_permission_overrides(
                 worktree, git_dir=git_dir, common=common, network=network,
             )
         else:
             sandbox_args = ["-s", "workspace-write"]
-            if network:
+            if network and not report:
                 sandbox_args.extend(("-c", "sandbox_workspace_write.network_access=true"))
         args = [
             "codex", "-a", "never", "exec", "--ignore-user-config", "-C", str(worktree),
@@ -144,8 +179,14 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
         return [*args, content]
     if provider == "agy":
         settings = []
+        skip_permissions = not report
         if report:
-            permissions = {"deny": ["command(*)", "mcp(*)", "read_url(*)", "execute_url(*)"]}
+            deny = ["mcp(*)", "read_url(*)", "execute_url(*)"]
+            if not report_probes:
+                deny.insert(0, "command(*)")
+            else:
+                skip_permissions = True
+            permissions = {"deny": deny}
             if source_root is not None and Path(source_root).resolve() != Path(worktree).resolve():
                 snapshot = str(Path(source_root).resolve())
                 if any(character in snapshot for character in "()\r\n"):
@@ -166,32 +207,74 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
             "agy", "--sandbox", "--mode", "accept-edits",
             "--disable-slash-commands", "--model", model, "--effort", effort,
             "--output-format", "stream-json", *settings,
-            *(["--dangerously-skip-permissions"] if not report else []),
+            *(["--dangerously-skip-permissions"] if skip_permissions else []),
             *(["--conversation", session] if session is not None else []), "-p", content,
         ]
     if provider == "claude":
+        sandbox = profile.get("sandbox", False)
+        if type(sandbox) is not bool:
+            raise ValueError("workers.claude.sandbox must be a boolean")
         args = [
             "claude", "--strict-mcp-config", "--setting-sources", "", "--permission-mode", "dontAsk", "--model", model,
             "--effort", effort, "--output-format", "stream-json", "--verbose",
         ]
         if report:
-            permissions = {"allow": ["Edit(./report.md)"], "blockReadsOutsideWorkingDirectories": True}
-            if source_root is not None and Path(source_root).resolve() != Path(worktree).resolve():
-                snapshot = str(Path(source_root).resolve())
-                # Claude's permission rules use gitignore patterns and a double leading slash
-                # for absolute paths. An additional working directory permits source reads.
-                literal = re.sub(r"([\\*?\[\]])", r"\\\1", snapshot)
-                permissions["deny"] = [f"Edit(/{literal}/**)", f"Read(/{literal}/.git)"]
-                args.extend(("--add-dir", snapshot))
-            report_settings = json.dumps({"permissions": permissions})
-            args.extend(("--tools", "Read,Glob,Grep,Write", "--settings", report_settings))
+            if report_probes and sandbox:
+                permissions = {
+                    "allow": ["Read", "Glob", "Grep", "Edit(./**)", "Write(./**)"],
+                    "deny": ["Bash(git push*)", "Bash(gh pr merge*)"],
+                    "blockReadsOutsideWorkingDirectories": True,
+                }
+                sandbox_settings = {
+                    "enabled": True,
+                    "autoAllowBashIfSandboxed": True,
+                    "allowUnsandboxedCommands": False,
+                    "failIfUnavailable": True,
+                    "network": {"allowLocalBinding": True},
+                }
+                if source_root is not None and Path(source_root).resolve() != Path(worktree).resolve():
+                    snapshot = str(Path(source_root).resolve())
+                    literal = re.sub(r"([\\*?\[\]])", r"\\\1", snapshot)
+                    permissions["deny"].extend((
+                        f"Edit(/{literal}/**)", f"Write(/{literal}/**)", f"Read(/{literal}/.git)",
+                    ))
+                    sandbox_settings["filesystem"] = {"denyWrite": [snapshot]}
+                    args.extend(("--add-dir", snapshot))
+                report_settings = json.dumps({"sandbox": sandbox_settings, "permissions": permissions})
+                args.extend(("--tools", "Read,Glob,Grep,Edit,Write,Bash", "--settings", report_settings))
+            else:
+                permissions = {"allow": ["Edit(./report.md)"], "blockReadsOutsideWorkingDirectories": True}
+                if source_root is not None and Path(source_root).resolve() != Path(worktree).resolve():
+                    snapshot = str(Path(source_root).resolve())
+                    # Claude's permission rules use gitignore patterns and a double leading slash
+                    # for absolute paths. An additional working directory permits source reads.
+                    literal = re.sub(r"([\\*?\[\]])", r"\\\1", snapshot)
+                    permissions["deny"] = [f"Edit(/{literal}/**)", f"Read(/{literal}/.git)"]
+                    args.extend(("--add-dir", snapshot))
+                report_settings = json.dumps({"permissions": permissions})
+                args.extend(("--tools", "Read,Glob,Grep,Write", "--settings", report_settings))
         else:
             allows = profile.get("allowed_tools", [])
             if not isinstance(allows, list) or any(not isinstance(item, str) or not item for item in allows):
                 raise ValueError("Claude allowed_tools must be a list of permission rules")
-            args.extend(("--tools", "Read,Glob,Grep,Edit,Write,Bash"))
+            args.extend(("--tools", "Read,Glob,Grep,Edit,Write,NotebookEdit,Bash"))
             settings = {}
-            if allows:
+            if sandbox:
+                git_paths = list(codex_git_metadata_dirs(worktree, git_dir=git_dir, common=common))
+                settings["sandbox"] = {
+                    "enabled": True,
+                    "autoAllowBashIfSandboxed": True,
+                    "allowUnsandboxedCommands": False,
+                    "failIfUnavailable": True,
+                    "filesystem": {"allowWrite": git_paths},
+                    "network": {"allowLocalBinding": True},
+                }
+                base_allow = ["Read", "Glob", "Grep", "Edit(./**)", "Write(./**)", "NotebookEdit"]
+                settings["permissions"] = {
+                    "allow": list(dict.fromkeys([*base_allow, *allows])),
+                    "deny": ["Bash(git push*)", "Bash(gh pr merge*)"],
+                }
+            elif allows:
                 settings["permissions"] = {"allow": allows}
             if "commit_trailer" in profile:
                 trailer = profile["commit_trailer"]
@@ -241,11 +324,25 @@ def _parse_reply_line(line):
 def reply_fields(content):
     lines = content.splitlines() if isinstance(content, str) else []
     found = {}
+    multiline_key = None
     for line in lines:
         parsed = _parse_reply_line(line)
         if parsed is not None:
             key, value = parsed
             found[key] = value
+            multiline_key = key if key == "UNSURE" else None
+            continue
+        if multiline_key is not None:
+            if not line.strip():
+                multiline_key = None
+                continue
+            continuation = MULTILINE_CONTINUATION.match(line)
+            if continuation:
+                item = continuation.group(1).strip()
+                if item:
+                    found[multiline_key] = f"{found[multiline_key]}; {item}" if found[multiline_key] else item
+                continue
+            multiline_key = None
     missing = [key for key in REPLY_FIELDS if key not in found]
     if missing:
         raise ValueError(f"Worker reply must contain four contract lines; missing {', '.join(missing)}")
@@ -263,13 +360,20 @@ def test_counts(content):
         return {}
     counts = {}
     for suite in content.split(";"):
-        match = SUITE.fullmatch(suite.strip())
+        clause = suite.strip()
+        if not clause:
+            continue
+        match = SUITE.fullmatch(clause)
         if not match:
-            raise ValueError("TESTS must use 'suite N passed [M failed] [K skipped]' or 'none'")
+            if not counts and re.fullmatch(r"none(?:\s+\([^()\r\n]+\))?", clause, re.IGNORECASE):
+                raise ValueError("TESTS must use 'suite N passed [M failed] [K skipped]' or 'none'")
+            continue
         name, passed, failed, skipped = match.groups()
         if name in counts:
             raise ValueError("TESTS repeats a suite name")
         counts[name] = {"passed": int(passed), "failed": int(failed or 0), "skipped": int(skipped or 0)}
+    if not counts:
+        raise ValueError("TESTS must use 'suite N passed [M failed] [K skipped]' or 'none'")
     return counts
 
 

@@ -249,6 +249,7 @@ def dispatch_options(config, spec, placeholder, pinned, evidence):
     candidates = {route_key(entry): entry for entry in config.get("routing", {}).get("candidates", [])}
     scores = {route_key(entry): entry for entry in evidence["eligible"]}
     network = network_required(config, spec)
+    probes = project.report_probes_enabled(config, spec)
     workers = config["workers"]
     checks = []
     for route, index in options:
@@ -256,11 +257,13 @@ def dispatch_options(config, spec, placeholder, pinned, evidence):
         candidate = candidates.get(key, {})
         worker = workers.get(route["provider"], {}) if isinstance(workers, dict) else {}
         worker = worker if isinstance(worker, dict) else {}
-        network_ok = route["provider"] != "codex" or (worker.get("network") is True and spec["type"] == "code")
+        network_ok = route["provider"] != "codex" or (worker.get("network") is True and (spec["type"] == "code" or probes))
         tools = set(candidate.get("tools", worker.get("tools", [])))
         missing = sorted(tool for tool in set(spec["required_tools"]) - tools
                          if not (network_ok and NETWORK_TOOL.search(tool.replace("_", " "))))
-        if network and not network_ok:
+        if probes and route["provider"] == "claude" and worker.get("sandbox") is not True:
+            error = "Job needs report probes and Claude sandbox is not enabled"
+        elif network and not network_ok:
             error = "Job needs sockets or a browser and Codex network access is unavailable"
         elif missing:
             error = "Missing required tools: " + ", ".join(missing)

@@ -159,6 +159,8 @@ def validate_job(spec):
         raise ValueError("route_pinned must be a boolean")
     if "auto_dispatch" in spec and type(spec["auto_dispatch"]) is not bool:
         raise ValueError("auto_dispatch must be a boolean")
+    if "allow_probes" in spec and (type(spec["allow_probes"]) is not bool or (spec["allow_probes"] and spec["type"] == "code")):
+        raise ValueError("allow_probes must be a boolean and may only be enabled for non-code jobs")
     if "orchestration_strategies" in spec:
         strategies = spec["orchestration_strategies"]
         if (spec["type"] != "design" or not isinstance(strategies, list) or len(strategies) < 2
@@ -211,6 +213,17 @@ def validate_job(spec):
     return normalized
 
 
+def report_probes_enabled(config, spec):
+    if spec["type"] == "code":
+        return False
+    if "allow_probes" in spec:
+        return bool(spec["allow_probes"])
+    value = config.get("report_probes", False)
+    if type(value) is not bool:
+        raise ValueError("report_probes must be a boolean")
+    return value
+
+
 def validate_dependencies(graph):
     pending = {}
     dependents = {job_id: [] for job_id in graph}
@@ -259,9 +272,44 @@ def save_job(db, spec, *, replace=False):
         validate_dependencies(graph)
         db.execute("""
             INSERT INTO jobs (id, spec) VALUES (?, ?)
-            ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, state = 'planned', route = NULL
+            ON CONFLICT(id) DO UPDATE SET spec = excluded.spec, state = 'planned'
         """, (key, json_text(spec)))
     return {"id": key, "state": "planned"}
+
+
+def remove_job(db, job_id):
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        row = get_job(db, job_id)
+        if row["state"] in ("merged", "accepted"):
+            raise ValueError("Cannot remove a completed job")
+        if row["state"] not in ("planned", "briefed"):
+            raise ValueError("Unclaim the job before removing it from the plan")
+        tables = {
+            item["name"]
+            for item in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if "job_claims" in tables and db.execute("SELECT 1 FROM job_claims WHERE job_id = ?", (job_id,)).fetchone():
+            raise ValueError("Unclaim the job before removing it from the plan")
+        dependents = [
+            other["id"]
+            for other in db.execute("SELECT id, spec FROM jobs WHERE id != ? ORDER BY id", (job_id,))
+            if job_id in json.loads(other["spec"]).get("depends_on", [])
+        ]
+        if dependents:
+            raise ValueError(f"Job {job_id} is required by {', '.join(dependents)}")
+        for table, column in (
+            ("dispatch_queue", "job"),
+            ("auto_dispatch", "job"),
+            ("merge_queue", "job"),
+            ("verification", "job"),
+            ("route_history", "job_id"),
+            ("briefs", "job_id"),
+        ):
+            if table in tables:
+                db.execute(f"DELETE FROM {table} WHERE {column} = ?", (job_id,))
+        db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
+    return {"id": job_id, "removed": True}
 
 
 def _schema_prefix(schema):
@@ -395,7 +443,7 @@ def render_brief(job_id, spec, selection):
         "COMMITS|PR: commit IDs, PR reference, or none",
         "STATUS: exactly one of done, complete, completed, success, passed, or ok when successful; otherwise state blocked or failed",
         "TESTS: suite N passed [M failed] [K skipped]; other-suite N passed, or none",
-        "UNSURE: unresolved issues or none",
+        "UNSURE: unresolved issues on one line, or none",
         "When running Python self-checks, use python3 -B to avoid leaving bytecode caches in the worktree.",
     ])
     return "\n".join(output) + "\n"

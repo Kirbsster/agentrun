@@ -109,7 +109,9 @@ class CliTests(unittest.TestCase):
         self.assertEqual([(row["provider"], row["account"]) for row in results],
                          [("claude", "pilot"), ("codex", "chat"), ("agy", "gemini")])
         self.assertEqual(self.run_cli("quota", "--repo", str(self.workspace), "--provider", "claude",
-                                      "--json")["account"], "default")
+                                      "--json")["account"], "pilot")
+        self.assertEqual(self.run_cli("quota", "--repo", str(self.workspace), "--provider", "claude",
+                                      "--account", "default", "--json")["account"], "default")
 
     def test_feedback_tracks_a_published_anchor_without_rendering_comment_text(self):
         repo = self.workspace

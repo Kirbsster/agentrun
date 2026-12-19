@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import tempfile
@@ -42,12 +43,14 @@ def admit_no_reply(db, repo, job):
     with closing(attempts.connect()) as shared:
         attempt = attempts.latest(shared, repo, job)
     result = json.loads(attempt["result"]) if attempt is not None and attempt["result"] else None
-    if result is None or result.get("reply") is not None:
+    if result is None:
         return False
     info = verify.details(db, job)
     diff = processes.run(["git", "diff", "--quiet", info["head"], "HEAD", "--"], cwd=info["worktree"])
     if diff.returncode != 1:
-        raise ValueError("The attempt left no reply and no committed work to verify")
+        if result.get("reply") is None:
+            raise ValueError("The attempt left no reply and no committed work to verify")
+        raise ValueError("The failed attempt left no committed work to verify")
     with db:
         db.execute("UPDATE jobs SET state = 'returned' WHERE id = ? AND state = 'failed'", (job,))
     return True
@@ -261,12 +264,17 @@ def cleanup_local_branch(repo, branch, head):
 
 
 def cleanup_remote_branch(repo, record, published):
+    ref = f"refs/heads/{record['branch']}"
     if not published:
+        try:
+            if not claim.git(repo, "ls-remote", "--heads", "origin", ref):
+                return {"status": "absent"}
+        except ValueError:
+            pass
         return preserved("Original origin identity or published head was not recorded")
     target, digest = claim.publication_target(repo)
     if (target, digest) != (record["github_repo"], record["origin_digest"]):
         return preserved("Origin changed since this claim was reserved")
-    ref = f"refs/heads/{record['branch']}"
     expected = f"{published}\t{ref}"
     remote = claim.git(repo, "ls-remote", "--heads", "origin", ref)
     if not remote:
@@ -418,6 +426,111 @@ def finalize(db, repo, job, *, report_only):
     # Also runs when an interrupted clean-up is retried; dispatched dependents are no longer eligible.
     auto_dispatch_dependents(db, repo, job)
     return result
+
+
+def unclaim(db, repo, job, *, force=False):
+    repo = Path(repo).resolve()
+    row = project.get_job(db, job)
+    if row["state"] in ("planned", "briefed"):
+        raise ValueError("Job is not claimed")
+    if row["state"] in ("merged", "accepted"):
+        raise ValueError("Completed jobs cannot be unclaimed")
+    if row["state"] == "running":
+        raise ValueError("Cancel and collect the running attempt before unclaiming")
+    with closing(attempts.connect()) as shared:
+        active = shared.execute(
+            f"SELECT id FROM attempts WHERE repo = ? AND job = ? AND state IN {attempts.ACTIVE_SQL} LIMIT 1",
+            (str(repo), job),
+        ).fetchone()
+        if active is not None:
+            raise ValueError("Cancel the active attempt before unclaiming")
+    entry = queue_entry(db, job)
+    if entry and entry["state"] in QUEUE_ACTIVE:
+        raise ValueError("The merge queue is processing this job")
+
+    info = verify.details(db, job)
+    branch = info.get("branch")
+    worktree = Path(info["worktree"])
+    if branch and worktree.exists() and not worktree.is_symlink():
+        dirty = bool(claim.git(worktree, "status", "--porcelain", "--untracked-files=all"))
+        head = claim.git(worktree, "rev-parse", "HEAD")
+        if (dirty or head != info["head"]) and not force:
+            raise ValueError("Claim worktree has local changes or commits; pass --force to discard them")
+
+    common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    results = {}
+    with claim.repository_lock(common) as directory:
+        reg_path = claim.record_path(repo, directory, job)
+        record = json.loads(reg_path.read_text(encoding="utf-8")) if reg_path.is_file() and not reg_path.is_symlink() else None
+
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dispatch_queue'").fetchone():
+            queued = db.execute("SELECT * FROM dispatch_queue WHERE job = ?", (job,)).fetchone()
+            if queued and attempts.queue_process_alive(queued):
+                try:
+                    os.killpg(queued["waiter_pid"], signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+
+        if worktree in claim.worktrees(repo):
+            claim.git(repo, "worktree", "remove", "--force", str(worktree))
+            results["worktree"] = {"status": "removed"}
+        elif worktree.exists():
+            results["worktree"] = preserved("Worktree directory is not registered with Git")
+        else:
+            results["worktree"] = {"status": "absent"}
+
+        if branch:
+            ref = f"refs/heads/{branch}"
+            if claim.ref_exists(repo, ref):
+                claim.git(repo, "branch", "-D", "--", branch)
+                results["local_branch"] = {"status": "removed"}
+            else:
+                results["local_branch"] = {"status": "absent"}
+
+            pr_info = (record or info).get("pr")
+            gh_repo = (record or info).get("github_repo")
+            if pr_info and gh_repo:
+                try:
+                    if record is not None:
+                        pr = pr_view(repo, record)
+                        if pr.get("state") == "OPEN":
+                            claim.invoke(["gh", "pr", "close", str(pr_info["number"]), "--repo", gh_repo], repo)
+                            results["pr"] = {"status": "closed"}
+                        else:
+                            results["pr"] = {"status": pr.get("state", "closed").lower()}
+                    else:
+                        claim.invoke(["gh", "pr", "close", str(pr_info["number"]), "--repo", gh_repo], repo)
+                        results["pr"] = {"status": "closed"}
+                except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                    results["pr"] = preserved(str(error))
+
+            try:
+                remote = claim.git(repo, "ls-remote", "--heads", "origin", ref)
+                if not remote:
+                    results["remote_branch"] = {"status": "absent"}
+                else:
+                    expected_head = (record or {}).get("published_head", info["head"])
+                    if force or remote == f"{expected_head}\t{ref}":
+                        claim.git(repo, "push", "origin", "--delete", ref)
+                        results["remote_branch"] = {"status": "removed"}
+                    else:
+                        results["remote_branch"] = preserved("Remote branch differs from the recorded claim head")
+            except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+                results["remote_branch"] = preserved(str(error))
+
+        reg_path.unlink(missing_ok=True)
+        tables = {
+            item["name"]
+            for item in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM job_claims WHERE job_id = ?", (job,))
+            for table in ("verification", "dispatch_queue", "merge_queue", "auto_dispatch"):
+                if table in tables:
+                    db.execute(f"DELETE FROM {table} WHERE job = ?", (job,))
+            db.execute("UPDATE jobs SET state = 'planned' WHERE id = ?", (job,))
+    return {"id": job, "state": "planned", "cleanup": results}
 
 
 def queue_initialized(db):

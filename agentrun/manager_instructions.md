@@ -31,10 +31,15 @@ Artifact hand-off in step 6.
 
 1. Create jobs with explicit scope, ownership, leave-alone paths, dependencies, docs, and
    acceptance checks. Split unsettled design questions into report jobs. Update callers within
-   approved scope, and amend or resequence jobs whose callers overlap.
+   approved scope, and amend or resequence jobs whose callers overlap. `agentrun plan edit`
+   keeps an existing route and `--pin` intact while resetting the job to `planned` so a fresh
+   brief is generated. Use `agentrun unclaim JOB` (with `--force` to discard local commits/edits)
+   to release a stuck or withdrawn claim, and `agentrun plan remove JOB` to remove an unclaimed
+   job that no other job depends on.
 2. Choose a planning placeholder with `agentrun route` and record the reason. A human can fix
    the provider, model, and effort with `agentrun route JOB ... --pin` or `"route_pinned": true`
-   in the job spec. Use `agentrun brief JOB --show` to review the brief.
+   in the job spec. Copy exact model IDs from `routing.ladders` (`route` warns if a model/effort
+   pair is off-ladder). Use `agentrun brief JOB --show` to review the brief.
 3. Call `agentrun claim JOB`, then explicitly call `agentrun dispatch JOB`. Use
    `agentrun wait --any` or `agentrun wait JOB` to wait without conversational polling. Use
    `agentrun workers`, `agentrun inspect JOB`, or bounded `agentrun logs JOB` for diagnosis.
@@ -66,8 +71,11 @@ Artifact hand-off in step 6.
    untrusted. Briefs instruct workers to stay within `May touch`, commit in-scope work, and list
    out-of-scope needs or sandbox-blocked checks under `UNSURE` rather than replying blocked. Call
    `agentrun verify JOB` (or `agentrun verify JOB --override-worker-status "reason"` when a worker
-   replied non-success despite valid committed work, which still enforces all Git, scope, and test
-   checks), then `agentrun ready JOB` after a passing report if the result is a code change. For a
+   replied non-success or failed despite valid committed work, which still enforces all Git, scope,
+   and test checks), then `agentrun ready JOB` after a passing report if the result is a code
+   change. `agentrun ready` is what pushes worker commits—never mark a PR ready by hand (`gh pr
+   ready`) without pushing and confirming the remote PR head matches the tested commit. Carry prior
+   work into a new job branch by cherry-pick, never merge (merge commits fail verification). For a
    verified report with a job-local artifact, use `agentrun accept JOB`.
 
    An Antigravity code attempt that exits without a reply is resumed once automatically, without
@@ -119,6 +127,12 @@ Create a job with `"type": "design"` when the build has open design questions. R
 claim, and dispatch it as a report job. Review its options and recommendation, verify it, then
 use `agentrun accept DESIGN-ID` to save the versioned report. Ask the human the questions that
 still need a decision.
+
+To allow `design`, `investigation`, or `review` jobs to run read-only probe scripts, tests, or
+browser checks inside the job-local artifact directory across Codex, Antigravity, and Claude,
+enable `"report_probes": true` in `.agentrun/config.json` (or `"allow_probes": true` on the job
+spec), with `workers.codex.network: true` and `workers.claude.sandbox: true` (requires `bwrap`
+and `socat` on PATH). Without probes enabled, report jobs run read-only without shell/network.
 
 For the build job, set `"design_pass": true`, include the design job ID in `depends_on`, and
 store the human's exact wording in the `design_answers` string. Use `agentrun plan edit` if the
