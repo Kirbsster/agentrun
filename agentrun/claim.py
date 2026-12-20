@@ -1,6 +1,7 @@
 """Reserve an approved job and reconcile its Git and GitHub claim."""
 
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -147,13 +148,50 @@ def path_prefix(pattern):
     return tuple(parts)
 
 
-def scopes_intersect(left, right):
-    for a in map(path_prefix, left):
-        for b in map(path_prefix, right):
-            length = min(len(a), len(b))
-            if a[:length] == b[:length]:
+def _has_glob(pattern):
+    return any(c in pattern for c in "*?[")
+
+
+def _pattern_intersects(left, right):
+    left = left.rstrip("/")
+    right = right.rstrip("/")
+    if not _has_glob(left) and not _has_glob(right):
+        a, b = PurePosixPath(left).parts, PurePosixPath(right).parts
+        length = min(len(a), len(b))
+        return a[:length] == b[:length]
+    if _has_glob(left) != _has_glob(right):
+        glob_pat, literal = (left, right) if _has_glob(left) else (right, left)
+        if fnmatch.fnmatchcase(literal, glob_pat):
+            return True
+        lit_parts = PurePosixPath(literal).parts
+        glob_prefix = path_prefix(glob_pat)
+        if len(lit_parts) <= len(glob_prefix) and glob_prefix[:len(lit_parts)] == lit_parts:
+            return True
+        for i in range(1, len(lit_parts)):
+            if fnmatch.fnmatchcase("/".join(lit_parts[:i]), glob_pat):
                 return True
-    return False
+        if "**" in glob_pat:
+            length = min(len(lit_parts), len(glob_prefix))
+            return lit_parts[:length] == glob_prefix[:length]
+        return False
+    a, b = path_prefix(left), path_prefix(right)
+    length = min(len(a), len(b))
+    if a[:length] != b[:length]:
+        return False
+    if a == b and "**" not in left and "**" not in right:
+        prefix_str = "/".join(a)
+        rem_a = left[len(prefix_str):].lstrip("/")
+        rem_b = right[len(prefix_str):].lstrip("/")
+        if "/" not in rem_a and "/" not in rem_b:
+            sa = rem_a.rsplit("*", 1)[-1] if "*" in rem_a and "?" not in rem_a and "[" not in rem_a else ""
+            sb = rem_b.rsplit("*", 1)[-1] if "*" in rem_b and "?" not in rem_b and "[" not in rem_b else ""
+            if sa and sb and not sa.endswith(sb) and not sb.endswith(sa):
+                return False
+    return True
+
+
+def scopes_intersect(left, right):
+    return any(_pattern_intersects(a, b) for a in left for b in right)
 
 
 def worktrees(repo):
