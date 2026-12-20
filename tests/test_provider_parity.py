@@ -82,6 +82,7 @@ class ClaudeSandboxAndReportParityTests(unittest.TestCase):
         self.assertTrue(sb["failIfUnavailable"])
         self.assertEqual(sb["filesystem"]["allowWrite"], ["/repo/.git/worktrees/wt", "/repo/.git"])
         self.assertTrue(sb["network"]["allowLocalBinding"])
+        self.assertTrue(sb["network"]["allowAllUnixSockets"])
         self.assertIn("Edit(./**)", settings["permissions"]["allow"])
         self.assertIn("NotebookEdit", settings["permissions"]["allow"])
         self.assertIn("Bash(custom*)", settings["permissions"]["allow"])
