@@ -140,13 +140,21 @@ def latest(db, repo, job):
     ).fetchone()
 
 
-def finish(db, attempt, state, exit_code=None, *, retry_auto_dispatch=True):
+def finish(db, attempt, state, exit_code=None, *, retry_auto_dispatch=True, auto_collect=True):
     with db:
-        row = db.execute("SELECT repo FROM attempts WHERE id = ?", (attempt,)).fetchone()
+        row = db.execute("SELECT repo, job FROM attempts WHERE id = ?", (attempt,)).fetchone()
         cursor = db.execute(f"""
             UPDATE attempts SET state = ?, exit_code = ?, finished = ?
             WHERE id = ? AND state IN {ACTIVE_SQL}
         """, (state, exit_code, time.time(), attempt))
+    if auto_collect and cursor.rowcount and row is not None:
+        # Move the job out of "running" as soon as its worker stops, so status,
+        # workers and wait never show a finished attempt as still running.
+        # Collection is idempotent; a manager's later collect returns this result.
+        try:
+            collect(Path(row["repo"]), row["job"])
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.TimeoutExpired):
+            pass
     if retry_auto_dispatch and cursor.rowcount and row is not None:
         from . import lifecycle
 

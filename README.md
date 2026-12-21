@@ -319,6 +319,10 @@ agentrun ready A1
 agentrun merged A1
 ```
 
+The supervisor collects an attempt as soon as its worker exits, so `status`, `workers` and the
+workspace view show `returned` or `failed` rather than `running`. `agentrun collect A1` then returns
+that stored result.
+
 Prefer `agentrun dispatch A1 --when-quota-allows` over `--override-quota` when quota is the
 only blocker. It dispatches immediately if admitted. Otherwise, if a blocking quota window has
 a future reset, the job is queued until the earliest such reset plus `quota_reset_margin_seconds`
