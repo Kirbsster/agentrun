@@ -351,6 +351,9 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
         self.assertEqual(self.cli("dispatch", *args)["id"], sent["id"])
         done = self.cli("wait", *args, "--timeout", "10")
         self.assertEqual(done["state"], "exited", self.cli("logs", *args, "--stream", "supervisor.log"))
+        # The supervisor collects on exit, so the job no longer reads as running.
+        job = self.cli("status", "--repo", str(self.repo))["jobs"][0]
+        self.assertEqual(job["state"], "returned", job)
         collected = self.cli("collect", *args)
         self.assertEqual(collected["state"], "returned", self.cli("logs", *args))
         self.assertEqual(collected["usage"], {"input_tokens": 17, "output_tokens": 2})

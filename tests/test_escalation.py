@@ -318,6 +318,12 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         args = ("--repo", str(self.repo), "UNCOL")
         self.cli("dispatch", *args, "--override-quota", "Fixture")
         self.cli("wait", *args, "--timeout", "10")
+        # The supervisor collects on exit; reset that to test the uncollected refusal.
+        shared = Path(self.env["XDG_STATE_HOME"]) / "agentrun/quota.sqlite3"
+        with sqlite3.connect(shared) as db:
+            db.execute("UPDATE attempts SET result = NULL WHERE job = 'UNCOL'")
+        with sqlite3.connect(self.repo / ".agentrun/state.sqlite3") as db:
+            db.execute("UPDATE jobs SET state = 'running' WHERE id = 'UNCOL'")
         uncollected = self.cli("escalate", *args, "--reason", "Too early", "--override-quota", "Fixture", code=1)
         self.assertIn("Collect", uncollected["error"])
         self.cli("collect", *args)
