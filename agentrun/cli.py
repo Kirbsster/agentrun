@@ -102,7 +102,11 @@ def parse_args(argv):
     verify_command.add_argument("--override-worker-status", metavar="REASON",
                                 help="Run verification even when the worker STATUS was not a success")
     for name in ("cancel", "inspect", "ready", "merged", "accept"):
-        project_command(name).add_argument("job")
+        command = project_command(name)
+        command.add_argument("job")
+        if name == "ready":
+            command.add_argument("--no-wait-ci", action="store_true",
+                                 help="Mark ready without waiting for verification.tests_in_ci")
     for name in ("workers", "recover"):
         project_command(name)
     merge_queue = project_command("merge-queue").add_subparsers(dest="action", required=True)
@@ -516,7 +520,7 @@ def run(args):
             result = verify.trial_merge(db, repo, args.left, args.right, args.profile)
             return result, f"{args.left} + {args.right} · trial merge {result['status']}"
         if args.command == "ready":
-            result = lifecycle.ready(db, repo, args.job)
+            result = lifecycle.ready(db, repo, args.job, wait_ci=not args.no_wait_ci)
             queued = result.get("merge_queue")
             detail = f" · {queued['state']} · {queued['reason']}" if queued else ""
             return result, f"{args.job} · ready · {result['pr']['url']}{detail}"
