@@ -361,6 +361,9 @@ def route_history(db, job_id):
     return [json.loads(row["route"])] if row and row["route"] else []
 
 
+ROUTABLE_STATES = ("planned", "briefed", "claimed", "returned", "failed")
+
+
 def route(db, job_id, provider, model, effort, reason, *, pin=False):
     if provider not in PROVIDERS or not MODEL_ID.fullmatch(model) or not JOB_ID.fullmatch(effort):
         raise ValueError("Provider, model and effort must be nonempty identifiers")
@@ -372,14 +375,16 @@ def route(db, job_id, provider, model, effort, reason, *, pin=False):
     with db:
         db.execute("BEGIN IMMEDIATE")
         row = get_job(db, job_id)
-        if row["state"] not in ("planned", "briefed"):
-            raise ValueError("Job route is locked after claim")
+        # A claimed job may change provider between attempts; only a live attempt locks it.
+        if row["state"] not in ROUTABLE_STATES:
+            raise ValueError("Job route is locked while an attempt is active or the job is finished")
         if pin or json.loads(row["spec"]).get("route_pinned"):
             selection["pinned"] = True
         if row["route"] != json_text(selection):
             previous = json.loads(row["route"]) if row["route"] else None
             record_route(db, job_id, selection, previous=previous)
-            db.execute("UPDATE jobs SET state = 'planned' WHERE id = ?", (job_id,))
+            if row["state"] in ("planned", "briefed"):
+                db.execute("UPDATE jobs SET state = 'planned' WHERE id = ?", (job_id,))
     return {"id": job_id, **selection}
 
 
