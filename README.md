@@ -353,6 +353,25 @@ worktree, including ignored and configured generated files, and the local and or
 branches at their recorded heads. It reports preserved items with reasons and retries
 only unfinished cleanup when run again.
 
+### What `verify` checks
+
+`agentrun verify` blocks only on what protects the project and the main branch:
+
+- the configured suites pass on the job's head (a suite that fails once and then passes its
+  reruns counts as a pass, reported as `flake` so the test can be fixed);
+- the worktree has no uncommitted tracked changes and no untracked, unignored files outside
+  `verification.generated` (git-ignored files such as caches are not counted);
+- the job's original base is still in its history, the branch merges cleanly with `origin/main`,
+  and no changed path matches `leave_alone` or runner metadata (`.git`, `.agentrun`);
+- the job's head and `origin/main` did not move while the suites ran.
+
+`may_touch` is advisory: it shapes the brief and the claim, and paths outside it are reported as
+`scope_notes` without failing verification. Merge checks against other open job branches and
+merge commits in the job's history are reported for information only (the merge queue rebases
+with `--no-rebase-merges`). Running `verify` again on an unchanged head, main and policy reuses
+the passing report instead of rerunning the suites. Protected paths in `merge.protected_paths`
+still keep a job for the human to merge.
+
 If a saved reply failed collection and a parser change addresses the failure, use
 `agentrun collect A1 --reparse` to process the same output and retain the earlier result.
 
@@ -529,8 +548,8 @@ Supported provider names are `claude`, `agy`, and `codex`.
 
 ### Continue work or check an integration
 
-Set `attempt_limit` in the job specification before claiming it. Each dispatch, follow-up,
-retry, and external handoff counts toward that limit. Collect an attempt before continuing.
+Set `attempt_limit` in the job specification before claiming it (default 4). Each dispatch,
+follow-up, retry, and external handoff counts toward that limit. Collect an attempt before continuing.
 
 ```sh
 agentrun followup A1 'Add the missing edge-case coverage'

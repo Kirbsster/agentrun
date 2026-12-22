@@ -696,11 +696,10 @@ def review_allows_merge(pr):
 
 
 def verify_queue_scope(repo, base, head, spec):
-    changed, _, merges, violations = verify.code_changes(repo, base, head, spec)
+    # The queue rebases with --no-rebase-merges, which flattens any merge commits.
+    changed, _, _, violations, _ = verify.code_changes(repo, base, head, spec)
     if violations:
-        raise ValueError(f"Scope violation (may_touch or leave_alone) in {len(violations)} changed paths")
-    if merges:
-        raise ValueError("Job history contains merge commits")
+        raise ValueError(f"Scope violation (leave_alone or runner metadata) in {len(violations)} changed paths")
     return changed
 
 

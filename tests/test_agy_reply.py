@@ -161,8 +161,18 @@ class AgyResumeTests(unittest.TestCase):
         self.assertEqual((report["status"], report["worker_status_overridden"]), ("pass", True))
         self.assertNotIn("failure_reason", self.job())
 
-    def test_override_still_enforces_scope(self):
+    def test_outside_may_touch_is_reported_not_blocking(self):
         self.run_job("violation")
+        self.cli("collect", *self.args, "A")
+        report = self.cli("verify", *self.args, "A", "--override-worker-status", "reason")
+        self.assertEqual(report["scope_violations"], [])
+        self.assertEqual(report["scope_notes"], ["other.py"])
+        again = self.cli("verify", *self.args, "A", "--override-worker-status", "reason")
+        self.assertTrue(again["reused"])
+        self.assertEqual(again["head"], report["head"])
+
+    def test_override_still_enforces_leave_alone(self):
+        self.run_job("violation", leave_alone=["other.py"])
         self.cli("collect", *self.args, "A")
         report = self.cli("verify", *self.args, "A", "--override-worker-status", "reason", code=1)
         self.assertEqual(report["scope_violations"], ["other.py"])

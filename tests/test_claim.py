@@ -472,13 +472,15 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
     def assert_branch_absent(self, ref, cwd):
         self.assertEqual(self.git("for-each-ref", "--format=%(refname)", ref, cwd=cwd), "")
 
-    def test_merge_removes_ignored_cache_while_verification_still_rejects_it(self):
+    def test_merge_removes_ignored_cache_and_verification_ignores_it(self):
         args, worktree, ref, _ = self.ready_for_cleanup()
         cache = worktree / "agentrun/__pycache__"
         cache.mkdir(parents=True)
         (cache / "module.pyc").touch()
+        self.assertTrue(verify.clean(worktree))
+        (worktree / "forgotten.txt").write_text("not committed")
         self.assertFalse(verify.clean(worktree))
-        self.assertTrue(verify.clean(worktree, ["*__pycache__*"]))
+        (worktree / "forgotten.txt").unlink()
         self.assertEqual(self.cli("merged", *args)["cleanup"], self.removed_cleanup())
         self.assertFalse(worktree.exists())
         self.assert_branch_absent(ref, self.repo)

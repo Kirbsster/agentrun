@@ -336,10 +336,10 @@ class WorkerContractTests(unittest.TestCase):
                     self.assertIsNone(result["provider_error"])
         self.assertEqual(adapters.reply_fields(reply + "\nan unrelated fifth line")["STATUS"], "done")
 
-    def test_only_a_known_flake_can_pass_on_clean_reruns(self):
+    def test_a_failure_that_passes_on_clean_reruns_is_a_flake(self):
         command = {"id": "suite", "argv": ["test"], "rerun_argv": ["isolated"]}
         outcomes = [{"status": "fail"}, {"status": "pass"}, {"status": "pass"}]
-        for flaky, expected in ((["suite"], "flake"), ([], "fail")):
+        for flaky, expected in ((["suite"], "flake"), ([], "flake")):
             with patch.object(verify, "test_once", side_effect=outcomes) as run:
                 result = verify.test_suite(Path("/repo"), "head", "main", command, {"known_flaky": flaky}, Path("/logs"))
                 self.assertEqual(result["status"], expected)
