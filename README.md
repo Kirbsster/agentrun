@@ -639,7 +639,10 @@ When the repository's own CI runs the tests on every pull request, set
 `"verification": {"tests_in_ci": "verify", ...}` (the check's name). `agentrun verify` then runs
 only the checks it needs to manage the job (clean tree, scope, base preserved, clean merge with
 `main`, stable refs, worker status) and records that the tests are the `verify` check. The human
-merges once that check is green; make it a required check so GitHub enforces it.
+merges once that check is green. `agentrun ready` marks the PR ready, then waits
+(`verification.ci_timeout_seconds`, default 3600) for that check on the exact head; a failed,
+cancelled or missing check turns the PR back to draft and returns the job. `--no-wait-ci` skips the
+wait. Where the plan allows it, also make the check required so GitHub enforces it.
 
 ### Agree the ladders, approval gates and quota order
 

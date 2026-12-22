@@ -98,7 +98,44 @@ def confirmed_pr_head(repo, record, head, **options):
     raise ValueError("GitHub has not confirmed the verified head. Retry ready after it updates.")
 
 
-def ready(db, repo, job):
+def ci_check(repo, record, head, name, *, timeout, interval=20):
+    """Wait for the named CI check on this exact commit; return its conclusion."""
+    deadline = time.monotonic() + timeout
+    while True:
+        result = processes.run(["gh", "api", f"repos/{record['github_repo']}/commits/{head}/check-runs",
+                                "-f", f"check_name={name}", "-X", "GET",
+                                "--jq", "[.check_runs[] | {status, conclusion, url: .html_url, id}]"], cwd=repo)
+        runs = json.loads(result.stdout or "[]") if result.returncode == 0 else []
+        latest = max(runs, key=lambda run: run["id"], default=None)
+        if latest and latest["status"] == "completed":
+            return latest["conclusion"], latest["url"]
+        if time.monotonic() >= deadline:
+            return "timed_out", latest["url"] if latest else None
+        time.sleep(interval)
+
+
+def ready(db, repo, job, *, wait_ci=True):
+    result = mark_ready(db, repo, job)
+    check = policy.settings(repo)["verification"].get("tests_in_ci")
+    if not check or not wait_ci:
+        return result
+    common = claim.git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    with claim.repository_lock(common) as directory:
+        _, record = registry(repo, directory, job)
+    timeout = policy.settings(repo)["verification"].get("ci_timeout_seconds", 3600)
+    conclusion, url = ci_check(repo, record, result["head"], check, timeout=timeout)
+    result |= {"ci": {"check": check, "conclusion": conclusion, "url": url}}
+    if conclusion != "success":
+        # A red or missing check sends the job back: the human is only asked to merge green PRs.
+        claim.invoke(["gh", "pr", "ready", str(record["pr"]["number"]),
+                      "--undo", "--repo", record["github_repo"]], repo)
+        with db:
+            db.execute("UPDATE jobs SET state = 'returned' WHERE id = ? AND state = 'ready'", (job,))
+        result["state"] = "returned"
+    return result
+
+
+def mark_ready(db, repo, job):
     row = project.get_job(db, job)
     if row["state"] not in ("verified", "ready"):
         raise ValueError("Verify the job before marking it ready")
