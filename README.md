@@ -633,6 +633,24 @@ sample sizes, resolved model IDs where reported, provider-specific token breakdo
 unknowns. The published version is immutable. The repository supplies the interview fixtures
 and grading evidence.
 
+### Agree the ladders, approval gates and quota order
+
+Agree the model ladders with the human when a project starts, and change them only when the
+human asks. The commands write `routing` in `.agentrun/config.json`:
+
+```sh
+agentrun routing ladder claude opus/low opus/medium opus/high   # lowest tier first
+agentrun routing approval --efforts high --models astra          # tiers that need approval
+agentrun routing quota-order on                                  # the default
+agentrun routing show
+```
+
+A route on a gated tier needs `agentrun route JOB ... --approved "who approved and why"`, and
+the approval is kept in the route's reason. Automatic choices at dispatch never move a job onto
+a gated tier. With quota order on, dispatch moves an unpinned job to an equivalent tier on
+another provider when that provider's unused quota (below the soft threshold) resets sooner, so
+quota that is about to expire is used first. `--pin` keeps the planned route.
+
 ### Escalate to a higher model tier
 
 Configure optional `routing.ladders` in `.agentrun/config.json` to map each provider to an ordered

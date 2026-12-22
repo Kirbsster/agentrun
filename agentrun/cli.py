@@ -57,8 +57,19 @@ def parse_args(argv):
     route.add_argument("--effort")
     route.add_argument("--reason")
     route.add_argument("--pin", action="store_true", help="Keep this route fixed at dispatch")
+    route.add_argument("--approved", metavar="REASON",
+                       help="The human's approval for a tier listed in routing.require_approval")
     route_report = project_command("routing").add_subparsers(dest="action", required=True)
     add_command(route_report, "report")
+    add_command(route_report, "show", help="Show the agreed ladders, approval gates and quota order")
+    ladder = add_command(route_report, "ladder", help="Set one provider's ladder, lowest tier first")
+    ladder.add_argument("provider", choices=project.PROVIDERS)
+    ladder.add_argument("tiers", nargs="+", metavar="MODEL/EFFORT")
+    gates = add_command(route_report, "approval", help="Set which tiers need the human's approval")
+    gates.add_argument("--efforts", nargs="*", default=None)
+    gates.add_argument("--models", nargs="*", default=None, metavar="SUBSTRING")
+    order = add_command(route_report, "quota-order", help="Prefer the equivalent tier whose quota resets soonest")
+    order.add_argument("setting", choices=("on", "off"))
     project_command("retro").add_argument("--proposal", type=Path)
 
     brief = project_command("brief")
@@ -417,9 +428,18 @@ def run(args):
             else:
                 result = interviews.publish(repo, args.run, args.version)
             return result, json.dumps(result, indent=2)
-        if args.command == "routing":
+        if args.command == "routing" and args.action == "report":
             result = routing.report(db, repo)
             return result, json.dumps(result, indent=2)
+        if args.command == "routing":
+            result = routing.update_settings(repo, args)
+            lines = [f"{name}: " + " → ".join(f"{tier['model']}/{tier['effort']}" for tier in tiers)
+                     for name, tiers in result["ladders"].items()] or ["No ladders agreed yet"]
+            gates = result["require_approval"]
+            lines.append("Needs approval: efforts " + (", ".join(gates["efforts"]) or "none")
+                         + "; models containing " + (", ".join(gates["models"]) or "none"))
+            lines.append("Quota order: " + ("use the soonest-resetting quota first" if result["prefer_expiring_quota"] else "off"))
+            return result, "\n".join(lines)
         if args.command == "handoff":
             if args.action == "start":
                 result = handoffs.start(repo, args.job, args.kind, args.session, args.override_quota)
@@ -455,7 +475,13 @@ def run(args):
                 return result, json.dumps(result, indent=2)
             if not all(value is not None for value in selection):
                 raise ValueError("Explicit routing requires --provider, --model, --effort and --reason")
-            result = project.route(db, args.job, args.provider, args.model, args.effort, args.reason, pin=args.pin)
+            gated = routing.needs_approval(routing.routing_policy(policy.settings(repo)),
+                                           {"provider": args.provider, "model": args.model, "effort": args.effort})
+            if gated and not (args.approved and args.approved.strip()):
+                raise ValueError(f"{args.provider} / {args.model} / {args.effort} needs the human's approval "
+                                 "(routing.require_approval): pass --approved \"who approved and why\"")
+            reason = args.reason + (f" · approved: {args.approved.strip()}" if gated else "")
+            result = project.route(db, args.job, args.provider, args.model, args.effort, reason, pin=args.pin)
             ladders = routing.ladders(policy.settings(repo))
             tiers = ladders.get(args.provider)
             summary = f"{args.job} · {args.provider} / {args.model} / {args.effort}"
