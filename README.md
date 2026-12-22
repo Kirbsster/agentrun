@@ -227,6 +227,7 @@ field, so confirm the account in Antigravity settings.
 {
   "project_concurrency": 2,
   "workers": {
+    "defaults": {"network": true, "deny_commands": ["git push", "gh pr merge"]},
     "claude": {
       "account": "manager",
       "subscription_only": true,
@@ -245,6 +246,12 @@ field, so confirm the account in Antigravity settings.
   "workspace": {"title": "Project status", "public_jobs": {"A1": {"title": "Handle empty input"}}}
 }
 ```
+
+`workers.defaults` holds settings shared by every provider; a provider's own keys override it.
+`deny_commands` (default `git push` and `gh pr merge`) lists command prefixes no worker may
+run: Antigravity gets `command(PREFIX*)` deny rules and Claude gets `Bash(PREFIX*)` deny rules
+in every mode. Codex has no per-command rules; its sandbox and the absence of push credentials
+in the reduced worker environment are what stop it pushing. Only `agentrun ready` pushes.
 
 Put global and account concurrency, quota soft and hard thresholds, the Claude manager reserve,
 and an optional per-attempt percentage reservation in

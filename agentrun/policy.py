@@ -40,6 +40,32 @@ def read(path, defaults):
     return defaults | value
 
 
+DEFAULT_DENY_COMMANDS = ["git push", "gh pr merge"]
+
+
+def worker_profiles(workers):
+    """Apply workers.defaults to each provider profile; a provider's own keys win."""
+    if not isinstance(workers, dict):
+        return workers
+    defaults = workers.get("defaults", {})
+    if not isinstance(defaults, dict):
+        raise ValueError("workers.defaults must be an object")
+    deny = defaults.get("deny_commands", DEFAULT_DENY_COMMANDS)
+    if not isinstance(deny, list) or any(not isinstance(item, str) or not item.strip()
+                                         or any(c in item for c in "()*\r\n\0") for item in deny):
+        raise ValueError("workers.defaults.deny_commands must list plain command prefixes")
+    shared = {key: value for key, value in defaults.items() if key != "deny_commands"}
+    profiles = {}
+    for name, profile in workers.items():
+        if name == "defaults":
+            continue
+        if isinstance(profile, dict):
+            profile = shared | profile
+            profile.setdefault("deny_commands", deny)
+        profiles[name] = profile
+    return profiles
+
+
 def settings(repo):
     return read(Path(repo) / ".agentrun" / "config.json", DEFAULT_PROJECT)
 
@@ -165,7 +191,7 @@ def quota_reset_margin(config):
 
 
 def worker_config(config, provider):
-    workers = config.get("workers")
+    workers = worker_profiles(config.get("workers"))
     entry = workers.get(provider) if isinstance(workers, dict) else None
     if not isinstance(entry, dict) or entry.get("subscription_only") is not True:
         raise ValueError(f"Configure {provider} as subscription-only with paid overages disabled before dispatch")

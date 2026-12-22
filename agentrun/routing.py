@@ -250,7 +250,7 @@ def dispatch_options(config, spec, placeholder, pinned, evidence):
     scores = {route_key(entry): entry for entry in evidence["eligible"]}
     network = network_required(config, spec)
     probes = project.report_probes_enabled(config, spec)
-    workers = config["workers"]
+    workers = policy.worker_profiles(config["workers"])
     checks = []
     for route, index in options:
         key = route_key(route)
