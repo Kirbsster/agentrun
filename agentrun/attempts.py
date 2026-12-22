@@ -713,7 +713,7 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             else:
                 route_snapshot = json.loads(current["route"]) | {"cli_version": cli_version}
             runtime = spec["runtime_seconds"]
-            selected_profile = {key: profile[key] for key in ("allow_git_metadata", "allowed_tools", "commit_trailer", "network", "sandbox")
+            selected_profile = {key: profile[key] for key in ("allow_git_metadata", "allowed_tools", "commit_trailer", "deny_commands", "network", "sandbox")
                                 if key in profile}
             if project.report_probes_enabled(config, spec):
                 selected_profile["report_probes"] = True

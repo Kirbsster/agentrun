@@ -25,6 +25,8 @@ TOKEN_FIELDS = {
 }
 
 
+DEFAULT_DENY = ("git push", "gh pr merge")
+
 def session_identifier(value):
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}", value) is not None
 
@@ -201,8 +203,11 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
                 for rule in allows
             ):
                 raise ValueError("Antigravity allowed_tools must be a list of command(...) rules")
+            permissions = {"deny": [f"command({item}*)" for item in profile.get("deny_commands", [])]}
             if allows:
-                settings = ["--settings", json.dumps({"permissions": {"allow": allows}})]
+                permissions["allow"] = allows
+            if permissions["deny"] or allows:
+                settings = ["--settings", json.dumps({"permissions": {k: v for k, v in permissions.items() if v}})]
         return [
             "agy", "--sandbox", "--mode", "accept-edits",
             "--disable-slash-commands", "--model", model, "--effort", effort,
@@ -272,10 +277,12 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
                 base_allow = ["Read", "Glob", "Grep", "Edit(./**)", "Write(./**)", "NotebookEdit"]
                 settings["permissions"] = {
                     "allow": list(dict.fromkeys([*base_allow, *allows])),
-                    "deny": ["Bash(git push*)", "Bash(gh pr merge*)"],
+                    "deny": [f"Bash({item}*)" for item in profile.get("deny_commands", DEFAULT_DENY)],
                 }
-            elif allows:
-                settings["permissions"] = {"allow": allows}
+            else:
+                settings["permissions"] = {"deny": [f"Bash({item}*)" for item in profile.get("deny_commands", DEFAULT_DENY)]}
+                if allows:
+                    settings["permissions"]["allow"] = allows
             if "commit_trailer" in profile:
                 trailer = profile["commit_trailer"]
                 if not isinstance(trailer, str) or len(trailer) > 240 or (trailer and not trailer.isprintable()):
