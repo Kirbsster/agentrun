@@ -230,7 +230,7 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
                     "autoAllowBashIfSandboxed": True,
                     "allowUnsandboxedCommands": False,
                     "failIfUnavailable": True,
-                    "network": {"allowLocalBinding": True},
+                    "network": {"allowLocalBinding": True, "allowAllUnixSockets": True},
                 }
                 if source_root is not None and Path(source_root).resolve() != Path(worktree).resolve():
                     snapshot = str(Path(source_root).resolve())
@@ -267,7 +267,7 @@ def command(route, worktree, directory, content, worker_kind, profile, common=No
                     "allowUnsandboxedCommands": False,
                     "failIfUnavailable": True,
                     "filesystem": {"allowWrite": git_paths},
-                    "network": {"allowLocalBinding": True},
+                    "network": {"allowLocalBinding": True, "allowAllUnixSockets": True},
                 }
                 base_allow = ["Read", "Glob", "Grep", "Edit(./**)", "Write(./**)", "NotebookEdit"]
                 settings["permissions"] = {
