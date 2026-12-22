@@ -549,7 +549,15 @@ Supported provider names are `claude`, `agy`, and `codex`.
 ### Continue work or check an integration
 
 Set `attempt_limit` in the job specification before claiming it (default 4). Each dispatch,
-follow-up, retry, and external handoff counts toward that limit. Collect an attempt before continuing.
+follow-up, retry, and external handoff counts toward that limit, except an attempt stopped by
+the machine or provider: killed (exit 137 or SIGKILL, for example out of memory), interrupted,
+failed to launch, or rate limited. Collection reports those as `resource_stop`.
+
+When a code attempt stops without success and leaves uncommitted work, collection commits it in
+the job's worktree (`salvaged_commit`, message "JOB: salvage uncommitted work ...") so a retry,
+on the same provider or another, starts from it. A claimed job's route can change between
+attempts: run `agentrun route JOB ...` while no attempt is active, then `agentrun retry JOB`
+(a follow-up cannot cross providers because it reuses the worker's session). Collect an attempt before continuing.
 
 ```sh
 agentrun followup A1 'Add the missing edge-case coverage'

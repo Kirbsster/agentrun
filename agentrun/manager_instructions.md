@@ -78,7 +78,9 @@ Artifact hand-off in step 6.
    outside `may_touch` are reported as `scope_notes`, not failures; `leave_alone` still blocks.
    Ignored files, other job branches moving, and merge commits do not fail verification, and a
    suite that passes on rerun counts as a `flake`. Re-running verify on an unchanged head reuses
-   the passing report. For a
+   the passing report. A killed, interrupted or rate-limited attempt does not use an attempt and
+   its uncommitted work is committed at collection; change provider with `agentrun route JOB`
+   (allowed between attempts) and continue with `agentrun retry JOB`. For a
    verified report with a job-local artifact, use `agentrun accept JOB`.
 
    An Antigravity code attempt that exits without a reply is resumed once automatically, without

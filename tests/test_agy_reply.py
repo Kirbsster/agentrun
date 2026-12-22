@@ -19,7 +19,9 @@ REPLY = "COMMITS|PR: local\nSTATUS: done\nTESTS: unit 1 passed\nUNSURE: none\n"
 
 FAKE_AGY = """
 import json
+import os
 import pathlib
+import signal
 import subprocess
 import sys
 
@@ -44,6 +46,10 @@ def commit(path):
     subprocess.run(["git", "commit", "-qm", "work"], check=True)
 
 
+if mode == "killed":
+    pathlib.Path("src").mkdir(exist_ok=True)
+    pathlib.Path("src/a.py").write_text("value = 2\\n")
+    os.kill(os.getpid(), signal.SIGKILL)
 if not resumed:
     if mode == "recover":
         pathlib.Path("src").mkdir(exist_ok=True)
@@ -170,6 +176,22 @@ class AgyResumeTests(unittest.TestCase):
         again = self.cli("verify", *self.args, "A", "--override-worker-status", "reason")
         self.assertTrue(again["reused"])
         self.assertEqual(again["head"], report["head"])
+
+    def test_killed_worker_keeps_its_work_and_does_not_use_an_attempt(self):
+        self.run_job("killed")
+        result = self.cli("collect", *self.args, "A")
+        self.assertTrue(result["resource_stop"])
+        self.assertTrue(result["salvaged_commit"])
+        with closing(project.open_state(self.repo)) as db:
+            worktree = Path(json.loads(db.execute("SELECT details FROM job_claims").fetchone()[0])["worktree"])
+        self.assertEqual(self.git("show", "HEAD:src/a.py", cwd=worktree), "value = 2")
+        self.assertIn("salvage", self.git("log", "-1", "--format=%s", cwd=worktree))
+        # attempt_limit is 1, but the killed attempt does not count, and the route may change.
+        self.cli("route", *self.args, "A", "--provider", "agy", "--model", "gemini-4-neon-medium",
+                 "--effort", "medium", "--reason", "Try a higher tier after the kill")
+        (self.root / "mode").write_text("recover")
+        self.cli("retry", *self.args, "A", "--reason", "Worker was killed", "--override-quota", "Fixture")
+        self.cli("wait", *self.args, "A", "--timeout", "60")
 
     def test_override_still_enforces_leave_alone(self):
         self.run_job("violation", leave_alone=["other.py"])

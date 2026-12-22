@@ -605,7 +605,10 @@ def dispatch(repo, job, override, *, mode="dispatch", note=None, handoff=None, m
             attempt_rows = db.execute("SELECT * FROM attempts WHERE repo = ? AND job = ? ORDER BY created, id",
                                       (str(repo), job)).fetchall()
             # Attempts stopped by their first stream reading never consumed a limit.
-            counted = [json.loads(entry["profile"]) for entry in attempt_rows]
+            # Attempts stopped by their first stream reading, or by the machine or provider
+            # (killed, interrupted, rate limited), never consumed a limit.
+            counted = [json.loads(entry["profile"]) for entry in attempt_rows
+                       if not json.loads(entry["result"] or "{}").get("resource_stop")]
             counted = [entry for entry in counted if not entry.get("quota_refusal")]
             escalations = sum(entry.get("mode") == "escalate" for entry in counted)
             ordinary = len(counted) - escalations
@@ -882,6 +885,41 @@ def wait(repo, job, timeout):
         time.sleep(0.2)
 
 
+RESOURCE_STOP_STATES = ("interrupted", "launch_failed")
+RESOURCE_STOP_EXIT_CODES = (-9, 137)
+
+
+def salvage_worktree(repo, job, state, provider_error):
+    """Commit a stopped code worker's uncommitted work so a retry or another provider keeps it."""
+    try:
+        with closing(project.open_state(repo)) as project_db:
+            spec = project_db.execute("SELECT spec FROM jobs WHERE id = ?", (job,)).fetchone()
+            claim_row = project_db.execute("SELECT details FROM job_claims WHERE job_id = ?", (job,)).fetchone()
+        if spec is None or claim_row is None or json.loads(spec["spec"])["type"] != "code":
+            return None
+        worktree = Path(json.loads(claim_row["details"])["worktree"])
+        if not worktree.is_dir():
+            return None
+        changed = processes.run(["git", "diff", "--name-only", "-z", "HEAD", "--"], cwd=worktree)
+        untracked = processes.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=worktree)
+        if changed.returncode or untracked.returncode:
+            return None
+        names = [name for name in (os.fsdecode(changed.stdout) + os.fsdecode(untracked.stdout)).split("\0") if name]
+        if not names:
+            return None
+        if processes.run(["git", "add", "-A", "--", *names], cwd=worktree).returncode:
+            return None
+        reason = provider_error or state
+        message = f"{job}: salvage uncommitted work after the worker stopped ({reason})"
+        commit = processes.run(["git", "-c", "commit.gpgSign=false", "commit", "-q", "--no-verify", "-m", message],
+                               cwd=worktree)
+        if commit.returncode:
+            return None
+        return processes.run(["git", "rev-parse", "HEAD"], cwd=worktree).stdout.decode().strip() or None
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.TimeoutExpired):
+        return None
+
+
 def collect(repo, job, *, reparse=False):
     with closing(connect()) as db:
         row = latest(db, repo, job)
@@ -906,6 +944,15 @@ def collect(repo, job, *, reparse=False):
                    "elapsed_seconds": row["finished"] - row["created"],
                    "mode": request.get("mode", "dispatch"), "prior_attempt": request.get("prior_attempt")})
     good = row["state"] == "exited" and row["exit_code"] == 0 and result["reply"] is not None and not result["provider_error"]
+    # A worker stopped by the machine or its provider (killed, interrupted, quota) did not fail
+    # on its merits: that attempt does not count toward attempt_limit.
+    if not good and (row["state"] in RESOURCE_STOP_STATES or row["exit_code"] in RESOURCE_STOP_EXIT_CODES
+                     or result["provider_error"] == "rate_limited"):
+        result["resource_stop"] = True
+    if not good and not reparse:
+        salvaged = salvage_worktree(repo, job, row["state"], result.get("provider_error"))
+        if salvaged:
+            result["salvaged_commit"] = salvaged
     if reparse and not good:
         raise ValueError(result.get("reply_error") or "The saved attempt still does not have a successful reply")
     with closing(connect(repo)) as db, db:
