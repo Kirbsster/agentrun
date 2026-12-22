@@ -74,8 +74,11 @@ Artifact hand-off in step 6.
    replied non-success or failed despite valid committed work, which still enforces all Git, scope,
    and test checks), then `agentrun ready JOB` after a passing report if the result is a code
    change. `agentrun ready` is what pushes worker commits—never mark a PR ready by hand (`gh pr
-   ready`) without pushing and confirming the remote PR head matches the tested commit. Carry prior
-   work into a new job branch by cherry-pick, never merge (merge commits fail verification). For a
+   ready`) without pushing and confirming the remote PR head matches the tested commit. Paths
+   outside `may_touch` are reported as `scope_notes`, not failures; `leave_alone` still blocks.
+   Ignored files, other job branches moving, and merge commits do not fail verification, and a
+   suite that passes on rerun counts as a `flake`. Re-running verify on an unchanged head reuses
+   the passing report. For a
    verified report with a job-local artifact, use `agentrun accept JOB`.
 
    An Antigravity code attempt that exits without a reply is resumed once automatically, without

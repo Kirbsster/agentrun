@@ -552,7 +552,7 @@ class JobPageTests(WorkspaceServerCase):
         self.assertIn("<dt>Complexity</dt><dd>4</dd>", merged)
         self.assertIn("<dt>Risk</dt><dd>2</dd>", merged)
         self.assertIn("<dt>Token budget</dt><dd>5000</dd>", merged)
-        self.assertIn("<dt>Attempt limit</dt><dd>1</dd>", merged)
+        self.assertIn("<dt>Attempt limit</dt><dd>4</dd>", merged)
         route = merged.split("<h2>Route</h2>", 1)[1].split("</section>", 1)[0]
         self.assertIn("<dt>Effort</dt><dd>high</dd>", route)
         history = route.split("<h3>Route history</h3>", 1)[1]

@@ -197,7 +197,7 @@ def validate_job(spec):
         if type(value) is not int or not 1 <= value <= 5:
             raise ValueError(f"{key} must be an integer from 1 to 5")
         normalized[key] = value
-    for key, default in (("runtime_seconds", 7200), ("attempt_limit", 1)):
+    for key, default in (("runtime_seconds", 7200), ("attempt_limit", 4)):
         value = spec.get(key, default)
         if type(value) is not int or value <= 0:
             raise ValueError(f"{key} must be a positive integer")

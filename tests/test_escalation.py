@@ -212,7 +212,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         (self.repo / ".agentrun/config.json").write_text(json.dumps(config))
 
     def prepare_job(self, job, *, provider="agy", model="gemini-4-neon-low", effort="low",
-                    attempt_limit=1, escalation_limit=None, scope=None):
+                    attempt_limit=1, escalation_limit=None, scope=None, leave_alone=None):
         spec = {
             "id": job, "title": "Escalation test job", "type": "code",
             "goal": "Implement and verify escalation", "milestone": "M1",
@@ -221,6 +221,8 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 10, "outpu
         }
         if escalation_limit is not None:
             spec["escalation_limit"] = escalation_limit
+        if leave_alone is not None:
+            spec["leave_alone"] = leave_alone
         spec_path = self.repo.parent / f"{job}.json"
         spec_path.write_text(json.dumps(spec))
         args = ("--repo", str(self.repo))

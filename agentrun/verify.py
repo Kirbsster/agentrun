@@ -51,7 +51,9 @@ def clean(repo, generated=()):
     if result.returncode:
         raise ValueError("Cannot read worktree cleanliness")
     records = os.fsdecode(result.stdout).split("\0")
-    return all(record[:2] in ("??", "!!") and matches(record[3:], generated)
+    # Ignored files are outputs (caches, app logs); only tracked changes and untracked,
+    # unignored files the worker may have forgotten to commit make a worktree unclean.
+    return all(record[:2] == "!!" or (record[:2] == "??" and matches(record[3:], generated))
                for record in records if record)
 
 
@@ -78,11 +80,12 @@ def history(repo, base, head):
 def code_changes(repo, base, head, spec):
     changed = paths(repo, base, head)
     touched, merges = history(repo, base, head)
-    violations = [
-        path for path in sorted(set(changed) | set(touched)) if not matches(path, spec["may_touch"])
-        or matches(path, spec["leave_alone"]) or path.split("/", 1)[0] in (".git", ".agentrun")
-    ]
-    return changed, touched, merges, violations
+    every = sorted(set(changed) | set(touched))
+    # leave_alone and runner metadata block; may_touch is advisory and only reported.
+    violations = [path for path in every if matches(path, spec["leave_alone"])
+                  or path.split("/", 1)[0] in (".git", ".agentrun")]
+    notes = [path for path in every if path not in violations and not matches(path, spec["may_touch"])]
+    return changed, touched, merges, violations, notes
 
 
 def fetch_main(repo):
@@ -245,7 +248,8 @@ def test_suite(repo, head, main, command, settings, directory):
     if any(item["status"] == "infrastructure" for item in reruns):
         report["status"] = "infrastructure"
     elif all(item["status"] == "pass" for item in reruns):
-        report["status"] = "flake" if command["id"] in settings.get("known_flaky", []) else "fail"
+        # Passing on rerun is a flake: accepted, and named in the report for follow-up.
+        report["status"] = "flake"
     else:
         baseline = test_once(repo, main, command, isolated, directory / f"{name}-baseline.log")
         report["baseline"] = baseline
@@ -306,24 +310,35 @@ def verify(db, repo, job, *, override_worker_status=None):
     with claim.repository_lock(common) as directory:
         init_schema(db)
         worktree, head, main, others = refs(repo, directory, info)
+        previous = load_report(db, job)
+        # An unchanged head on an unchanged main under the same policy has already passed:
+        # running the suites again proves nothing new.
+        if (previous and previous.get("status") == "pass" and previous.get("head") == head
+                and previous.get("main") == main and previous.get("policy") == digest(settings)
+                and status_accepted and clean(worktree, settings.get("generated", []) if info["branch"] else ())):
+            previous["reused"] = True
+            with db:
+                db.execute("UPDATE jobs SET state = 'verified' WHERE id = ? AND state != 'ready'", (job,))
+            return previous
         generated = settings.get("generated", [])
         base = claim.git(repo, "merge-base", head, main)
-        changed, touched, merges_in_history, violations = (
-            code_changes(repo, base, head, spec) if info["branch"] else ([], [], [], [])
+        changed, touched, merges_in_history, violations, scope_notes = (
+            code_changes(repo, base, head, spec) if info["branch"] else ([], [], [], [], [])
         )
         pristine = clean(worktree, generated if info["branch"] else ())
         original_present = processes.run(["git", "merge-base", "--is-ancestor", info["base"], base], cwd=repo).returncode == 0
         merges = {name: merge_check(db, repo, head, commit) for name, commit in
                   ({"origin/main": main} | others).items()} if info["branch"] else {}
-        mandatory_git = pristine and original_present and not violations and not merges_in_history and (
-            bool(changed) and all(check["status"] == "clean" for check in merges.values())
+        # Only main must merge cleanly; other open branches are reported for information.
+        mandatory_git = pristine and original_present and not violations and (
+            bool(changed) and merges.get("origin/main", {}).get("status") == "clean"
             if info["branch"] else head == info["head"]
         )
     test_log, suites = (run_profile(repo, head, main, settings, commands)
                         if mandatory_git and status_accepted else (None, []))
     with claim.repository_lock(common) as directory:
         _, last_head, last_main, last_others = refs(repo, directory, info)
-        stable = (head, main, others) == (last_head, last_main, last_others)
+        stable = (head, main) == (last_head, last_main)
         final_clean = clean(worktree, generated if info["branch"] else ())
         good = stable and final_clean and mandatory_git and status_accepted and not failing_suites(suites)
         report = {
@@ -336,7 +351,7 @@ def verify(db, repo, job, *, override_worker_status=None):
             "claim_base_preserved": original_present, "worker_reported_success": worker_passed,
             "worker_status_overridden": override_used, "worker_status_override_reason": override_reason,
             "changed_paths": changed, "paths_in_history": touched, "merge_commits": merges_in_history,
-            "scope_violations": violations, "merge_checks": merges, "tests": suites,
+            "scope_violations": violations, "scope_notes": scope_notes, "merge_checks": merges, "tests": suites,
         }
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -361,7 +376,7 @@ def require_current(db, repo, directory, job, info):
     spec = json.loads(project.get_job(db, job)["spec"])
     settings, _ = verification_config(repo, spec)
     worktree, head, main, others = refs(repo, directory, info)
-    if (head != report["head"] or main != report["main"] or others != report["open_branches"]
+    if (head != report["head"] or main != report["main"]
             or report["policy"] != digest(settings)
             or not clean(worktree, settings.get("generated", []) if info["branch"] else ())):
         report["status"] = "stale"

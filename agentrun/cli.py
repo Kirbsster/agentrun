@@ -470,7 +470,15 @@ def run(args):
             return result, f"{args.job} · unclaimed · {result['state']}"
         if args.command == "verify":
             result = lifecycle.verify_job(db, repo, args.job, override_worker_status=args.override_worker_status)
-            return result, f"{args.job} · verification {result['status']}"
+            text = f"{args.job} · verification {result['status']}"
+            flakes = [suite["id"] for suite in result.get("tests", []) if suite.get("status") == "flake"]
+            if flakes:
+                text += f" · flaky (passed on rerun): {', '.join(flakes)}"
+            if result.get("scope_notes"):
+                text += f" · outside may_touch: {', '.join(result['scope_notes'])}"
+            if result.get("reused"):
+                text += " · reused the passing report for this head"
+            return result, text
         if args.command == "trial-merge":
             result = verify.trial_merge(db, repo, args.left, args.right, args.profile)
             return result, f"{args.left} + {args.right} · trial merge {result['status']}"
@@ -553,6 +561,7 @@ def update_outputs(args, result):
     if command == "verify":
         fields["verified_head"] = result["head"]
         fields["scope_violations"] = len(result["scope_violations"])
+        fields["scope_notes"] = len(result.get("scope_notes", []))
         if result.get("worker_status_overridden"):
             fields["worker_status_override_reason"] = result.get("worker_status_override_reason")
     event = "return_reparsed" if command == "collect" and result.get("previous_collection") else events[command]
