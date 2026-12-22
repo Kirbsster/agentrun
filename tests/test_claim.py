@@ -440,6 +440,20 @@ print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 17, 'outpu
     def test_dispatch_replaces_placeholder_without_changing_claim(self):
         self.dispatch_with_confirmed_codex_route("claude")
 
+    def test_tests_in_ci_runs_job_checks_but_no_suites(self):
+        config_path = self.repo / ".agentrun/config.json"
+        config = json.loads(config_path.read_text())
+        config["verification"] = {"profiles": {"standard": [{"id": "boom", "argv": ["false"]}]},
+                                  "tests_in_ci": "verify"}
+        config_path.write_text(json.dumps(config))
+        spec = {"verification_profile": "standard", "type": "code"}
+        settings, commands = verify.verification_config(self.repo, spec)
+        self.assertEqual((settings["tests_in_ci"], commands), ("verify", []))
+        config["verification"]["tests_in_ci"] = " "
+        config_path.write_text(json.dumps(config))
+        with self.assertRaises(ValueError):
+            verify.verification_config(self.repo, spec)
+
     def ready_for_cleanup(self, *, generated=()):
         args = ("--repo", str(self.repo), "CLEAN")
         (self.repo / ".gitignore").write_text("__pycache__/\n")

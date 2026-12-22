@@ -196,6 +196,12 @@ def verification_config(repo, spec):
                                            for key, value in env.items()):
             raise ValueError(f"Verification command {name} environment must be a string map")
         checked[name] = command
+    delegated = settings.get("tests_in_ci")
+    if delegated is not None and (not isinstance(delegated, str) or not delegated.strip()):
+        raise ValueError("verification.tests_in_ci must name the pull request check that runs the tests")
+    if delegated:
+        # Code compatibility is the repository's CI check; agentrun keeps only the job checks.
+        return settings, []
     if not checked and spec["type"] == "code" and settings.get("allow_empty") is not True:
         raise ValueError("Code verification requires configured test commands or explicit verification.allow_empty")
     repeats = settings.get("flake_repeats", 2)
@@ -347,6 +353,7 @@ def verify(db, repo, job, *, override_worker_status=None):
             "environment": {"system": platform.system(), "machine": platform.machine(), "python": platform.python_version(),
                             "commands": [command["id"] for command in commands]},
             "test_logs": test_log,
+            "tests_in_ci": settings.get("tests_in_ci"),
             "clean": pristine and final_clean, "refs_stable": stable,
             "claim_base_preserved": original_present, "worker_reported_success": worker_passed,
             "worker_status_overridden": override_used, "worker_status_override_reason": override_reason,
