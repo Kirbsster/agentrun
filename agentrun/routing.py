@@ -1,6 +1,7 @@
 """Explainable model recommendations from explicit policies and reviewed profiles."""
 
 import json
+from pathlib import Path
 import math
 import re
 import shutil
@@ -228,6 +229,64 @@ def network_required(config, spec):
     ])) for command in commands)
 
 
+def routing_policy(config):
+    """Quota order and approval gates from routing in .agentrun/config.json."""
+    routing_config = config.get("routing", {}) if isinstance(config, dict) else {}
+    prefer = routing_config.get("prefer_expiring_quota", True)
+    gates = routing_config.get("require_approval", {})
+    if type(prefer) is not bool:
+        raise ValueError("routing.prefer_expiring_quota must be a boolean")
+    if not isinstance(gates, dict) or any(
+            not isinstance(gates.get(key, []), list) or any(not isinstance(item, str) or not item for item in gates.get(key, []))
+            for key in ("efforts", "models")):
+        raise ValueError("routing.require_approval needs lists of efforts and model substrings")
+    return {"prefer_expiring_quota": prefer,
+            "require_approval": {"efforts": list(gates.get("efforts", [])), "models": list(gates.get("models", []))}}
+
+
+def update_settings(repo, args):
+    """Show or change the project's agreed ladders and approval gates in .agentrun/config.json."""
+    from . import workspace
+
+    path = Path(repo) / ".agentrun" / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    section = config.setdefault("routing", {})
+    if args.action == "ladder":
+        tiers = []
+        for item in args.tiers:
+            model, slash, effort = item.rpartition("/")
+            if not slash or not model or not effort:
+                raise ValueError(f"Give each tier as MODEL/EFFORT, not {item!r}")
+            project.validate_model_effort(args.provider, model, effort)
+            tiers.append({"model": model, "effort": effort})
+        section.setdefault("ladders", {})[args.provider] = tiers
+    elif args.action == "approval":
+        gates = section.setdefault("require_approval", {})
+        if args.efforts is not None:
+            gates["efforts"] = args.efforts
+        if args.models is not None:
+            gates["models"] = args.models
+    elif args.action == "quota-order":
+        section["prefer_expiring_quota"] = args.setting == "on"
+    if args.action != "show":
+        routing_policy(config)
+        workspace.atomic(path, json.dumps(config, indent=2, allow_nan=False) + "\n")
+    return {"ladders": section.get("ladders", {})} | routing_policy(config)
+
+
+def needs_approval(policy_settings, route):
+    gates = policy_settings["require_approval"]
+    return route["effort"] in gates["efforts"] or any(part in route["model"] for part in gates["models"])
+
+
+def quota_expiry(candidate, soft):
+    """When the soonest-resetting window with headroom resets (inf if none): use that quota first."""
+    resets = [window.get("resets_at") for window in candidate.get("quota_windows", [])
+              if window.get("status") == "observed" and window.get("resets_at")
+              and window.get("used_percentage", 100) < soft]
+    return min(resets, default=math.inf)
+
+
 def dispatch_options(config, spec, placeholder, pinned, evidence):
     """Build options within the placeholder's ladder tier, or at each starting tier."""
     configured = ladders(config)
@@ -278,7 +337,7 @@ def dispatch_options(config, spec, placeholder, pinned, evidence):
     return checks, network
 
 
-def confirm(placeholder, pinned, options, history, *, network, spec, evidence, evaluate, now):
+def confirm(placeholder, pinned, options, history, *, network, spec, evidence, evaluate, now, policy_settings=None):
     """Evaluate live options without a quota override and explain the selected route."""
     checks = []
     for option in options:
@@ -305,7 +364,11 @@ def confirm(placeholder, pinned, options, history, *, network, spec, evidence, e
         return (key in unsuccessful, candidate.get("provisional", False) and key in refused,
                 -sample.get("score", 0), key)
 
-    eligible = [candidate for candidate, error in checks if error is None]
+    policy_settings = policy_settings or {"prefer_expiring_quota": False,
+                                          "require_approval": {"efforts": [], "models": []}}
+    # Automatic choices never move a job onto a tier that needs the human's approval.
+    eligible = [candidate for candidate, error in checks if error is None
+                and (candidate is original or not needs_approval(policy_settings, candidate["route"]))]
     alternatives = [candidate for candidate in eligible if candidate is not original]
     cheaper = [candidate for candidate in alternatives if original and proven_cheaper(candidate)]
     equivalent = [candidate for candidate in alternatives if original and candidate["tier"] == original["tier"]]
@@ -316,6 +379,11 @@ def confirm(placeholder, pinned, options, history, *, network, spec, evidence, e
             chosen, reason = min(cheaper, key=rank), "Reviewed evidence supports a cheaper route for this complexity"
         elif original.get("provisional") and route_key(original["route"]) in refused and equivalent:
             chosen, reason = min(equivalent, key=rank), "Placeholder was previously refused during provisional quota admission"
+        elif policy_settings["prefer_expiring_quota"] and not pinned and equivalent:
+            soft = (original.get("quota_policy") or {}).get("soft_used_percentage", 85)
+            soonest = min(equivalent, key=lambda candidate: (quota_expiry(candidate, soft), rank(candidate)))
+            if quota_expiry(soonest, soft) < quota_expiry(original, soft):
+                chosen, reason = soonest, "Equivalent tier whose unused quota resets soonest"
     elif original and (equivalent or cheaper):
         chosen = min(equivalent or cheaper, key=rank)
         reason = f"Placeholder unavailable: {original['blocked']}"

@@ -494,7 +494,7 @@ def confirm_dispatch(db, repo, config, shared, spec, placeholder, pinned, option
 
     selected, confirmation, blocked = routing.confirm(
         placeholder, pinned, options, routing_history(attempt_rows), network=network,
-        spec=spec, evidence=evidence, evaluate=evaluate, now=now)
+        spec=spec, evidence=evidence, evaluate=evaluate, now=now, policy_settings=routing.routing_policy(config))
     return selected, confirmation, blocked, checks
 
 

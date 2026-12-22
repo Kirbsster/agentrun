@@ -94,13 +94,13 @@ class DispatchQueueTests(unittest.TestCase):
     def start_time(self, entry):
         return datetime.fromisoformat(entry["start_at"]).timestamp()
 
-    def ladders(self, providers=("codex", "agy"), **extra):
+    def ladders(self, providers=("codex", "agy"), routing_extra=None, **extra):
         path = self.repo / ".agentrun/config.json"
         config = json.loads(path.read_text())
         config.update(extra)
         config["routing"] = {"ladders": {
             name: [{"model": "model-1", "effort": effort} for effort in ("low", "medium", "high")]
-            for name in providers}}
+            for name in providers}, **(routing_extra or {})}
         path.write_text(json.dumps(config))
 
     def current_quota(self, codex, agy):
@@ -169,8 +169,23 @@ class DispatchQueueTests(unittest.TestCase):
         self.assertEqual(by_provider["codex"]["concurrency"]["account"], 1)
         self.assertIn("Account worker concurrency", by_provider["codex"]["blocked"])
 
+    def test_equivalent_tier_with_soonest_resetting_quota_is_used_first(self):
+        self.ladders()
+        self.claim_job(provider="codex")
+        self.reading(("primary", 10, self.now + 86400), provider="codex")
+        self.reading(("primary", 10, self.now + 300), provider="agy")
+        self.assertEqual(self.send()["provider"], "agy")
+        self.assertIn("resets soonest", self.inspect()["confirmation_reason"])
+
+    def test_quota_order_can_be_turned_off_and_never_picks_a_gated_tier(self):
+        self.ladders(routing_extra={"prefer_expiring_quota": False})
+        self.claim_job(provider="codex")
+        self.reading(("primary", 10, self.now + 86400), provider="codex")
+        self.reading(("primary", 10, self.now + 300), provider="agy")
+        self.assertEqual(self.send()["provider"], "codex")
+
     def test_prior_provisional_quota_refusal_favors_an_equivalent_route(self):
-        self.ladders(providers=("claude", "agy"))
+        self.ladders(providers=("claude", "agy"), routing_extra={"prefer_expiring_quota": False})
         self.claim_job(provider="claude")
         self.current_quota(10, 10)
         first = self.send()

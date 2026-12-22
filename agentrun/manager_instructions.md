@@ -29,6 +29,11 @@ Artifact hand-off in step 6.
 
 ## Core workflow
 
+0. At the start of a project, agree the model ladders and approval gates with the human
+   (`agentrun routing ladder ...`, `agentrun routing approval ...`) and confirm them with
+   `agentrun routing show`. Change them only when the human asks. Never route a gated tier
+   without the human's approval in `--approved`. Dispatch uses the soonest-expiring quota first.
+
 1. Create jobs with explicit scope, ownership, leave-alone paths, dependencies, docs, and
    acceptance checks. Split unsettled design questions into report jobs. Update callers within
    approved scope, and amend or resequence jobs whose callers overlap. `agentrun plan edit`
