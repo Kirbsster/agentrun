@@ -80,7 +80,8 @@ Artifact hand-off in step 6.
    suite that passes on rerun counts as a `flake`. Re-running verify on an unchanged head reuses
    the passing report. A killed, interrupted or rate-limited attempt does not use an attempt and
    its uncommitted work is committed at collection; change provider with `agentrun route JOB`
-   (allowed between attempts) and continue with `agentrun retry JOB`. For a
+   (allowed between attempts) and continue with `agentrun retry JOB`. Amend a
+   claimed job's goal, acceptance or scope between attempts with `agentrun plan edit`. For a
    verified report with a job-local artifact, use `agentrun accept JOB`.
 
    An Antigravity code attempt that exits without a reply is resumed once automatically, without

@@ -436,8 +436,15 @@ def run(args):
             return result, "\n".join(f"{row['id']} · {row['anchor']}" for row in result) or "No feedback"
         if args.command == "plan" and args.action in ("add", "edit"):
             with args.file.open(encoding="utf-8") as file:
-                result = project.save_job(db, json.load(file), replace=args.action == "edit")
-            return result, f"{result['id']} · {result['state']}"
+                spec = json.load(file)
+            existing = db.execute("SELECT state, spec FROM jobs WHERE id = ?", (spec.get("id"),)).fetchone()
+            if (args.action == "edit" and existing and existing["state"] in project.AMENDABLE_STATES
+                    and json.loads(existing["spec"]).get("may_touch") != spec.get("may_touch")):
+                # Reserve the new paths first so a conflict leaves the job unchanged.
+                claim.amend_scope(repo, spec["id"], project.validate_job(dict(spec))["may_touch"])
+            result = project.save_job(db, spec, replace=args.action == "edit")
+            suffix = " · amended; the next attempt gets a fresh brief" if result.get("amended") else ""
+            return result, f"{result['id']} · {result['state']}{suffix}"
         if args.command == "plan" and args.action == "remove":
             result = project.remove_job(db, args.job)
             return result, f"{result['id']} · removed"

@@ -193,6 +193,28 @@ class AgyResumeTests(unittest.TestCase):
         self.cli("retry", *self.args, "A", "--reason", "Worker was killed", "--override-quota", "Fixture")
         self.cli("wait", *self.args, "A", "--timeout", "60")
 
+    def test_claimed_job_spec_can_be_amended_between_attempts(self):
+        self.run_job("silent")
+        self.cli("collect", *self.args, "A")
+        spec_path = self.repo.parent / "A.json"
+        spec = json.loads(spec_path.read_text())
+        spec["goal"] = "Amended goal with the missing detail"
+        spec["may_touch"] = ["src/a.py", "tests/fixtures/a/*"]
+        spec_path.write_text(json.dumps(spec))
+        result = self.cli("plan", *self.args, "edit", str(spec_path))
+        self.assertTrue(result["amended"])
+        self.assertIn(result["state"], ("returned", "failed"))
+        brief = self.cli("inspect", *self.args, "A")
+        self.assertIn("Amended goal", json.dumps(brief))
+        spec["depends_on"] = ["Z"]
+        spec_path.write_text(json.dumps(spec))
+        self.cli("plan", *self.args, "edit", str(spec_path), code=1)
+
+    def test_route_refuses_a_model_effort_pair_the_provider_rejects(self):
+        self.prepare_job("A")
+        self.cli("route", *self.args, "A", "--provider", "agy", "--model", "gemini-4-neon-medium",
+                 "--effort", "low", "--reason", "Mismatch", code=1)
+
     def test_override_still_enforces_leave_alone(self):
         self.run_job("violation", leave_alone=["other.py"])
         self.cli("collect", *self.args, "A")

@@ -216,6 +216,27 @@ def record_path(repo, directory, job):
     return directory / f"{key}.json"
 
 
+def amend_scope(repo, job_id, may_touch):
+    """Update a claimed job's reserved paths, refusing overlap with other active claims."""
+    repo = Path(repo)
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    with repository_lock(common) as directory:
+        mine = record_path(repo, directory, job_id)
+        if not mine.exists() or mine.is_symlink():
+            return
+        for path in directory.glob("*.json"):
+            if path == mine or path.is_symlink():
+                continue
+            other = json.loads(path.read_text(encoding="utf-8"))
+            if other.get("branch") and scopes_intersect(may_touch, other["may_touch"]):
+                raise ValueError(f"Amended scope conflicts with active code claim {other['job']}")
+        record = json.loads(mine.read_text(encoding="utf-8"))
+        record["may_touch"] = list(may_touch)
+        temporary = mine.with_suffix(".tmp")
+        temporary.write_text(json.dumps(record), encoding="utf-8")
+        os.replace(temporary, mine)
+
+
 def reserve(repo, directory, job_id, row, spec):
     reservation = record_path(repo, directory, job_id)
     if reservation.exists():

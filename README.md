@@ -557,7 +557,15 @@ When a code attempt stops without success and leaves uncommitted work, collectio
 the job's worktree (`salvaged_commit`, message "JOB: salvage uncommitted work ...") so a retry,
 on the same provider or another, starts from it. A claimed job's route can change between
 attempts: run `agentrun route JOB ...` while no attempt is active, then `agentrun retry JOB`
-(a follow-up cannot cross providers because it reuses the worker's session). Collect an attempt before continuing.
+(a follow-up cannot cross providers because it reuses the worker's session).
+
+`agentrun plan edit` also amends a claimed job between attempts (state `claimed`, `returned` or
+`failed`): goal, acceptance, docs, limits and scope can change, the claim and branch stay, and a
+fresh brief is saved for the next attempt. New `may_touch` paths are reserved first and refused
+if they overlap another active claim. `type` and `depends_on` cannot be amended.
+
+`agentrun route` refuses model and effort pairs a provider rejects, such as an Antigravity
+`gemini-4-neon-medium` model at effort `low`. Collect an attempt before continuing.
 
 ```sh
 agentrun followup A1 'Add the missing edge-case coverage'
