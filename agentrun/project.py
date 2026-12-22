@@ -252,6 +252,9 @@ def get_job(db, job_id):
     return row
 
 
+AMENDABLE_STATES = ("claimed", "returned", "failed")
+
+
 def save_job(db, spec, *, replace=False):
     spec = validate_job(spec)
     key = spec["id"]
@@ -262,8 +265,20 @@ def save_job(db, spec, *, replace=False):
             return {"id": key, "state": existing["state"]}
         if bool(existing) != replace:
             raise ValueError(f"Job {key} {'already exists' if existing else 'does not exist'}")
+        if existing and existing["state"] in AMENDABLE_STATES:
+            # Amend a claimed job between attempts: the claim, branch and route stay; the next
+            # attempt gets a fresh brief. Changing identity or dependencies needs a new job.
+            before = json.loads(existing["spec"])
+            for field in ("type", "depends_on"):
+                if before.get(field) != spec.get(field):
+                    raise ValueError(f"A claimed job's {field} cannot be amended")
+            db.execute("UPDATE jobs SET spec = ? WHERE id = ?", (json_text(spec), key))
+            if existing["route"]:
+                save_brief_version(db, key, spec, json.loads(existing["route"]))
+            return {"id": key, "state": existing["state"], "amended": True,
+                    "scope_changed": before["may_touch"] != spec["may_touch"], "may_touch": spec["may_touch"]}
         if existing and existing["state"] not in ("planned", "briefed"):
-            raise ValueError("Only planned and briefed jobs can be edited")
+            raise ValueError("Only planned, briefed, or claimed jobs between attempts can be edited")
         graph = {
             row["id"]: json.loads(row["spec"])["depends_on"]
             for row in db.execute("SELECT id, spec FROM jobs")
@@ -361,6 +376,16 @@ def route_history(db, job_id):
     return [json.loads(row["route"])] if row and row["route"] else []
 
 
+def validate_model_effort(provider, model, effort):
+    """Refuse pairs a provider is known to reject, before a claim locks them in."""
+    if provider == "agy":
+        tier = re.search(r"-(low|medium|high)$", model)
+        if tier and tier.group(1) != effort:
+            raise ValueError(f"Antigravity model {model} runs only at effort {tier.group(1)}, not {effort}")
+    if effort not in ("low", "medium", "high", "xhigh", "max", "minimal"):
+        raise ValueError(f"Unknown effort {effort!r}")
+
+
 ROUTABLE_STATES = ("planned", "briefed", "claimed", "returned", "failed")
 
 
@@ -369,6 +394,7 @@ def route(db, job_id, provider, model, effort, reason, *, pin=False):
         raise ValueError("Provider, model and effort must be nonempty identifiers")
     if not reason.strip():
         raise ValueError("Route reason is required")
+    validate_model_effort(provider, model, effort)
     selection = {"provider": provider, "model": model, "effort": effort,
                  "reason": reason, "source": "manager_selection"}
     ensure_route_history(db)
