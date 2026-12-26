@@ -160,6 +160,31 @@ class ClaudeQuotaTests(unittest.TestCase):
         self.assertEqual([(row["status"], row["age_seconds"]) for row in windows],
                          [("stale", 1801), ("stale", 1801)])
 
+    def weekly_after(self, *frames, live=False):
+        for now, five, seven in frames:
+            quota.capture({"rate_limits": {
+                "five_hour": {"used_percentage": five[0], "resets_at": five[1]},
+                "seven_day": {"used_percentage": seven, "resets_at": 90000},
+            }}, "pilot", now=now, path=self.path, live=live)
+        weekly = quota.status("pilot", 1800, now=now, path=self.path)["windows"][1]
+        return weekly["used_percentage"], weekly["status"]
+
+    def test_early_reset_lowers_the_weekly_reading_and_old_frames_cannot_restore_it(self):
+        old = (10000, (18, 15000), 70)
+        new = (30000, (4, 40000), 12)
+        self.assertEqual(self.weekly_after(old, new), (12, "observed"))
+        # Idle sessions replay frames from the old window, and from earlier in this one.
+        self.assertEqual(self.weekly_after((30100, (18, 15000), 70), (30200, (3, 40000), 70)), (12, "observed"))
+        self.assertEqual(self.weekly_after((30300, (4, 40000), 13)), (13, "observed"))
+
+    def test_lower_weekly_reading_needs_a_newer_five_hour_window(self):
+        self.assertEqual(self.weekly_after((10000, (18, 15000), 70), (10100, (18, 15000), 12)), (70, "observed"))
+        self.assertEqual(self.weekly_after((10200, (19, 15000), 12)), (12, "observed"))
+
+    def test_live_frame_lowers_the_weekly_reading_at_once(self):
+        self.weekly_after((10000, (18, 15000), 70))
+        self.assertEqual(self.weekly_after((10100, (2, 15000), 12), live=True), (12, "observed"))
+
     def test_legacy_database_migrates_and_preserves_observations(self):
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("""

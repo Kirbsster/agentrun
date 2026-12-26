@@ -83,8 +83,29 @@ def read_frame(stream):
     return frame
 
 
-def capture(frame, account, *, now=None, path=None):
-    """Persist only valid subscription windows. Never retain the full status frame."""
+def _five_hour_order(rate_limits, stored):
+    """Compare a frame's five-hour window with the stored one: 1 newer, -1 older, 0 same or unknown.
+
+    Usage only grows until its window resets, so (reset time, usage) puts frames in time order.
+    """
+    window = rate_limits.get("five_hour")
+    if stored is None or not isinstance(window, dict):
+        return 0
+    used, resets_at = window.get("used_percentage"), window.get("resets_at")
+    if type(used) not in (int, float) or type(resets_at) is not int:
+        return 0
+    seen, known = (resets_at, used), (stored["resets_at"], stored["used_percentage"])
+    return (seen > known) - (seen < known)
+
+
+def capture(frame, account, *, now=None, path=None, live=False):
+    """Persist only valid subscription windows. Never retain the full status frame.
+
+    A weekly reading may fall within its window, because a subscription can be reset early.
+    It is taken when ``live`` says the frame was just received from Claude, or when the
+    frame's five-hour window is newer than the stored one. An idle session replays old
+    frames: one whose five-hour window is older cannot change the weekly reading.
+    """
     account_label(account)
     now = int(time.time()) if now is None else now
     rate_limits = frame.get("rate_limits")
@@ -110,6 +131,13 @@ def capture(frame, account, *, now=None, path=None):
     if not windows:
         return 0
     with closing(connect(path or quota_db())) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        order = _five_hour_order(rate_limits, db.execute(
+            "SELECT * FROM claude_windows WHERE account = ? AND window = 'five_hour'", (account,)).fetchone())
+        for window in windows:
+            window["newer"] = window["window"] == "seven_day" and (live or order > 0)
+        if order < 0 and not live:
+            windows = [window for window in windows if window["window"] != "seven_day"]
         upsert = """
             INSERT INTO claude_windows (account, window, used_percentage, resets_at, first_seen_at)
             VALUES (:account, :window, :used, :reset, :seen)
@@ -121,6 +149,8 @@ def capture(frame, account, *, now=None, path=None):
             WHERE excluded.resets_at > claude_windows.resets_at
                OR (excluded.resets_at = claude_windows.resets_at
                    AND excluded.used_percentage > claude_windows.used_percentage)
+               OR (:newer AND (excluded.resets_at != claude_windows.resets_at
+                   OR excluded.used_percentage != claude_windows.used_percentage))
         """
         unchanged = [window for window in windows if not db.execute(upsert, window).rowcount]
         if db.total_changes:
@@ -178,7 +208,7 @@ def capture_stream_event(line, account, *, now=None, path=None, source=STREAM_SO
     event = stream_event(line, now=now)
     if event is None:
         return None
-    capture({"rate_limits": event["windows"]}, account, now=now, path=path)
+    capture({"rate_limits": event["windows"]}, account, now=now, path=path, live=True)
     return event
 
 
