@@ -187,8 +187,10 @@ subscription plans. A live Claude Code 2.1.336 session delivered both subscripti
 to this receiver. Missing windows show as unknown. A frame that records a new window,
 a later reset, or higher usage also confirms any other reported window whose usage and
 reset time match the stored values. A frame without any such advance leaves freshness
-unchanged, so replayed callbacks alone cannot keep a reading fresh. Lower usage within
-the same reset window is ignored. Age is measured from when the stored reading first
+unchanged, so replayed callbacks alone cannot keep a reading fresh. Lower weekly usage, as
+after an early reset, is taken from a worker's stream, or from a frame whose five-hour window
+is newer than the stored one. A frame whose five-hour window is older cannot change the weekly
+reading. Lower five-hour usage within the same window is ignored. Age is measured from when the stored reading first
 appeared or was last confirmed, whichever is later. Readings show as stale after 30 minutes
 by default and as expired when their reset time passes. Adjust the display freshness
 threshold with `--max-age SECONDS`. Use Claude Code's
